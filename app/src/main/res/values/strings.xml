@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NetPulse Guard</string>
+    <string name="tile_label">NetPulse</string>
+    <string name="notif_channel_name">Local Firewall Status</string>
+    <string name="notif_channel_desc">Persistent indicator while NetPulse Guard local VPN firewall is active.</string>
+</resources>

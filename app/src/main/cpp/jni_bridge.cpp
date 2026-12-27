@@ -1,0 +1,417 @@
+#include <arpa/inet.h>
+#include <cstring>
+#include <jni.h>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "tun_engine.hpp"
+
+namespace {
+
+JavaVM* gVm = nullptr;
+std::mutex gServiceMutex;
+jobject gServiceRef = nullptr;
+jmethodID gProtectMethod = nullptr;
+jmethodID gLookupUidMethod = nullptr;
+
+thread_local JNIEnv* tEngineEnv = nullptr;
+netpulse::EngineContext gEngine;
+
+void parseIpLiteral(const char* ipStr, uint8_t outIp[16], bool& outIsIpv6) noexcept {
+    std::memset(outIp, 0, 16);
+    outIsIpv6 = false;
+    if (ipStr == nullptr || ipStr[0] == '\0') {
+        // Default safe upstream fallback: 1.1.1.1
+        outIp[0] = 1; outIp[1] = 1; outIp[2] = 1; outIp[3] = 1;
+        return;
+    }
+    in_addr v4{};
+    if (inet_pton(AF_INET, ipStr, &v4) == 1) {
+        std::memcpy(outIp, &v4, 4);
+        outIsIpv6 = false;
+        return;
+    }
+    in6_addr v6{};
+    if (inet_pton(AF_INET6, ipStr, &v6) == 1) {
+        std::memcpy(outIp, &v6, 16);
+        outIsIpv6 = true;
+        return;
+    }
+    outIp[0] = 1; outIp[1] = 1; outIp[2] = 1; outIp[3] = 1;
+}
+
+void onEngineThreadStart(void*) {
+    if (gVm == nullptr) return;
+    JNIEnv* env = nullptr;
+    JavaVMAttachArgs args{};
+    args.version = JNI_VERSION_1_6;
+    args.name = const_cast<char*>("netpulse-tun");
+    args.group = nullptr;
+    if (gVm->AttachCurrentThread(&env, &args) == JNI_OK) {
+        tEngineEnv = env;
+    }
+}
+
+void onEngineThreadExit(void*) {
+    if (gVm != nullptr && tEngineEnv != nullptr) {
+        gVm->DetachCurrentThread();
+        tEngineEnv = nullptr;
+    }
+}
+
+bool protectSocketCb(void*, int fd) {
+    if (tEngineEnv == nullptr || gServiceRef == nullptr || gProtectMethod == nullptr) {
+        return false;
+    }
+    jboolean ok = tEngineEnv->CallBooleanMethod(gServiceRef, gProtectMethod, static_cast<jint>(fd));
+    if (tEngineEnv->ExceptionCheck()) {
+        tEngineEnv->ExceptionClear();
+        return false;
+    }
+    return ok == JNI_TRUE;
+}
+
+int32_t lookupUidCb(
+    void*,
+    uint8_t proto,
+    bool isIpv6,
+    const uint8_t srcIp[16],
+    uint16_t srcPort,
+    const uint8_t dstIp[16],
+    uint16_t dstPort
+) {
+    if (tEngineEnv == nullptr || gServiceRef == nullptr || gLookupUidMethod == nullptr) {
+        return -1;
+    }
+    jlong srcHi = 0, srcLo = 0, dstHi = 0, dstLo = 0;
+    if (isIpv6) {
+        srcHi = static_cast<jlong>(netpulse::readU64Be(srcIp));
+        srcLo = static_cast<jlong>(netpulse::readU64Be(srcIp + 8));
+        dstHi = static_cast<jlong>(netpulse::readU64Be(dstIp));
+        dstLo = static_cast<jlong>(netpulse::readU64Be(dstIp + 8));
+    } else {
+        srcLo = static_cast<jlong>(netpulse::readU32Be(srcIp));
+        dstLo = static_cast<jlong>(netpulse::readU32Be(dstIp));
+    }
+
+    jint uid = tEngineEnv->CallIntMethod(
+        gServiceRef,
+        gLookupUidMethod,
+        static_cast<jint>(proto),
+        static_cast<jint>(isIpv6 ? 1 : 0),
+        static_cast<jint>(srcPort),
+        static_cast<jint>(dstPort),
+        srcHi, srcLo, dstHi, dstLo
+    );
+    if (tEngineEnv->ExceptionCheck()) {
+        tEngineEnv->ExceptionClear();
+        return -1;
+    }
+    return static_cast<int32_t>(uid);
+}
+
+void releaseServiceRef(JNIEnv* env) {
+    std::lock_guard<std::mutex> lock(gServiceMutex);
+    if (gServiceRef != nullptr) {
+        env->DeleteGlobalRef(gServiceRef);
+        gServiceRef = nullptr;
+    }
+    gProtectMethod = nullptr;
+    gLookupUidMethod = nullptr;
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+    gVm = vm;
+    return JNI_VERSION_1_6;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeStart(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jint tunFd,
+    jint mode,
+    jint selfUid,
+    jobject vpnService
+) {
+    if (vpnService == nullptr || tunFd < 0) return JNI_FALSE;
+
+    {
+        std::lock_guard<std::mutex> lock(gServiceMutex);
+        if (gServiceRef != nullptr) {
+            env->DeleteGlobalRef(gServiceRef);
+        }
+        gServiceRef = env->NewGlobalRef(vpnService);
+        jclass cls = env->GetObjectClass(gServiceRef);
+        gProtectMethod = env->GetMethodID(cls, "protectSocket", "(I)Z");
+        gLookupUidMethod = env->GetMethodID(cls, "lookupOwnerUid", "(IIIIJJJJ)I");
+        env->DeleteLocalRef(cls);
+        if (gProtectMethod == nullptr || gLookupUidMethod == nullptr) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteGlobalRef(gServiceRef);
+            gServiceRef = nullptr;
+            return JNI_FALSE;
+        }
+    }
+
+    netpulse::PlatformCallbacks cb{};
+    cb.protectSocket = protectSocketCb;
+    cb.lookupUid = lookupUidCb;
+    cb.onThreadStart = onEngineThreadStart;
+    cb.onThreadExit = onEngineThreadExit;
+
+    const auto engMode = (mode == netpulse::MODE_ECO_DNS_ONLY)
+        ? netpulse::MODE_ECO_DNS_ONLY
+        : netpulse::MODE_FULL_FIREWALL;
+    bool ok = gEngine.start(static_cast<int>(tunFd), engMode, static_cast<int32_t>(selfUid), cb);
+    if (!ok) {
+        releaseServiceRef(env);
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeStop(JNIEnv* env, jobject /*thiz*/) {
+    gEngine.stop();
+    releaseServiceRef(env);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeIsRunning(JNIEnv*, jobject /*thiz*/) {
+    return gEngine.isRunning() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeSetNetworkState(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jint networkType,
+    jstring upstreamDns
+) {
+    uint8_t ip[16]{};
+    bool isIpv6 = false;
+    if (upstreamDns != nullptr) {
+        const char* chars = env->GetStringUTFChars(upstreamDns, nullptr);
+        parseIpLiteral(chars, ip, isIpv6);
+        env->ReleaseStringUTFChars(upstreamDns, chars);
+    } else {
+        parseIpLiteral(nullptr, ip, isIpv6);
+    }
+    gEngine.setNetworkState(static_cast<netpulse::NetworkType>(networkType), ip, isIpv6);
+}
+
+JNIEXPORT void JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeSetScreenState(
+    JNIEnv*,
+    jobject /*thiz*/,
+    jboolean isScreenOff,
+    jboolean sleepShieldActive
+) {
+    gEngine.setScreenState(isScreenOff == JNI_TRUE, sleepShieldActive == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeSetConfig(
+    JNIEnv*,
+    jobject /*thiz*/,
+    jboolean blockQuic,
+    jboolean blockIpv6Leaks,
+    jint dnsBlockMode,
+    jint shieldMask
+) {
+    gEngine.setConfig(
+        blockQuic == JNI_TRUE,
+        blockIpv6Leaks == JNI_TRUE,
+        static_cast<netpulse::DnsBlockMode>(dnsBlockMode),
+        static_cast<uint8_t>(shieldMask & 0x0F)
+    );
+}
+
+JNIEXPORT void JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeResetStagingRules(JNIEnv*, jobject /*thiz*/) {
+    gEngine.resetStagingRules();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeAddBlocklistGzBytes(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jbyteArray gzBytes,
+    jint categoryBit
+) {
+    if (gzBytes == nullptr) return 0;
+    const jsize len = env->GetArrayLength(gzBytes);
+    if (len <= 0) return 0;
+    jbyte* ptr = env->GetByteArrayElements(gzBytes, nullptr);
+    if (ptr == nullptr) return 0;
+    size_t added = gEngine.addStagingGzBytes(
+        reinterpret_cast<const uint8_t*>(ptr),
+        static_cast<size_t>(len),
+        static_cast<uint8_t>(categoryBit & 0xFF)
+    );
+    env->ReleaseByteArrayElements(gzBytes, ptr, JNI_ABORT);
+    return static_cast<jint>(added);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeAddBlocklistTextBytes(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jbyteArray textBytes,
+    jint categoryBit
+) {
+    if (textBytes == nullptr) return 0;
+    const jsize len = env->GetArrayLength(textBytes);
+    if (len <= 0) return 0;
+    jbyte* ptr = env->GetByteArrayElements(textBytes, nullptr);
+    if (ptr == nullptr) return 0;
+    size_t added = gEngine.addStagingTextBuffer(
+        reinterpret_cast<const char*>(ptr),
+        static_cast<size_t>(len),
+        static_cast<uint8_t>(categoryBit & 0xFF)
+    );
+    env->ReleaseByteArrayElements(textBytes, ptr, JNI_ABORT);
+    return static_cast<jint>(added);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeAddDomains(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jobjectArray domains,
+    jint categoryBit
+) {
+    if (domains == nullptr) return 0;
+    const jsize count = env->GetArrayLength(domains);
+    jint added = 0;
+    for (jsize i = 0; i < count; ++i) {
+        auto jstr = static_cast<jstring>(env->GetObjectArrayElement(domains, i));
+        if (jstr == nullptr) continue;
+        const char* chars = env->GetStringUTFChars(jstr, nullptr);
+        if (chars != nullptr) {
+            if (gEngine.addStagingDomain(chars, static_cast<uint8_t>(categoryBit & 0xFF))) {
+                ++added;
+            }
+            env->ReleaseStringUTFChars(jstr, chars);
+        }
+        env->DeleteLocalRef(jstr);
+    }
+    return added;
+}
+
+JNIEXPORT void JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeAddAppDomainRule(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jint uid,
+    jstring domain,
+    jboolean isAllow
+) {
+    if (domain == nullptr) return;
+    const char* chars = env->GetStringUTFChars(domain, nullptr);
+    if (chars != nullptr) {
+        gEngine.addStagingAppDomain(static_cast<int32_t>(uid), chars, isAllow == JNI_TRUE);
+        env->ReleaseStringUTFChars(domain, chars);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeSetStagingAppRules(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jintArray uids,
+    jbyteArray flags
+) {
+    if (uids == nullptr || flags == nullptr) return;
+    const jsize n = env->GetArrayLength(uids);
+    if (n <= 0 || env->GetArrayLength(flags) != n) return;
+    jint* uidPtr = env->GetIntArrayElements(uids, nullptr);
+    jbyte* flagPtr = env->GetByteArrayElements(flags, nullptr);
+    if (uidPtr && flagPtr) {
+        gEngine.setStagingAppRules(
+            reinterpret_cast<const int32_t*>(uidPtr),
+            reinterpret_cast<const uint8_t*>(flagPtr),
+            static_cast<size_t>(n)
+        );
+    }
+    if (uidPtr) env->ReleaseIntArrayElements(uids, uidPtr, JNI_ABORT);
+    if (flagPtr) env->ReleaseByteArrayElements(flags, flagPtr, JNI_ABORT);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeCommitRules(JNIEnv*, jobject /*thiz*/) {
+    return static_cast<jint>(gEngine.commitStagingRules());
+}
+
+JNIEXPORT void JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeUpdateAppRulesLive(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jintArray uids,
+    jbyteArray flags
+) {
+    if (uids == nullptr || flags == nullptr) return;
+    const jsize n = env->GetArrayLength(uids);
+    if (env->GetArrayLength(flags) != n) return;
+    if (n == 0) {
+        gEngine.updateAppRulesLive(nullptr, nullptr, 0);
+        return;
+    }
+    jint* uidPtr = env->GetIntArrayElements(uids, nullptr);
+    jbyte* flagPtr = env->GetByteArrayElements(flags, nullptr);
+    if (uidPtr && flagPtr) {
+        gEngine.updateAppRulesLive(
+            reinterpret_cast<const int32_t*>(uidPtr),
+            reinterpret_cast<const uint8_t*>(flagPtr),
+            static_cast<size_t>(n)
+        );
+    }
+    if (uidPtr) env->ReleaseIntArrayElements(uids, uidPtr, JNI_ABORT);
+    if (flagPtr) env->ReleaseByteArrayElements(flags, flagPtr, JNI_ABORT);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeDrainEventsInto(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jobject directBuffer
+) {
+    if (directBuffer == nullptr) return 0;
+    auto* addr = static_cast<uint8_t*>(env->GetDirectBufferAddress(directBuffer));
+    const jlong cap = env->GetDirectBufferCapacity(directBuffer);
+    if (addr == nullptr || cap <= 0) return 0;
+    return static_cast<jint>(gEngine.drainEventsInto(addr, static_cast<size_t>(cap)));
+}
+
+JNIEXPORT void JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeGetStats(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlongArray outStats
+) {
+    if (outStats == nullptr || env->GetArrayLength(outStats) < 12) return;
+    const netpulse::EngineStats s = gEngine.getStats();
+    jlong vals[12] = {
+        static_cast<jlong>(s.packetsIn),
+        static_cast<jlong>(s.packetsOut),
+        static_cast<jlong>(s.bytesAllowed),
+        static_cast<jlong>(s.bytesBlocked),
+        static_cast<jlong>(s.allowedFlows),
+        static_cast<jlong>(s.blockedFlows),
+        static_cast<jlong>(s.ghostPings),
+        static_cast<jlong>(s.dnsBlocked),
+        static_cast<jlong>(s.sniBlocked),
+        static_cast<jlong>(s.droppedEvents),
+        static_cast<jlong>(s.activeTcp),
+        static_cast<jlong>(s.activeUdp),
+    };
+    env->SetLongArrayRegion(outStats, 0, 12, vals);
+}
+
+} // extern "C"
