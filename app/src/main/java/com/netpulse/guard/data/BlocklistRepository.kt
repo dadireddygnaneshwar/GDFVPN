@@ -3,10 +3,12 @@ package com.netpulse.guard.data
 import android.content.Context
 import android.net.Uri
 import com.netpulse.guard.engine.NativeEngine
+import com.netpulse.guard.model.AppRuleFlags
 import com.netpulse.guard.model.ShieldCounts
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.zip.GZIPInputStream
@@ -23,25 +25,27 @@ class BlocklistRepository(
     @Synchronized
     fun loadIntoNativeEngine(): Int {
         if (!NativeEngine.ensureLoaded()) return 0
+        prefs.purgeExpiredBreakGlass()
         NativeEngine.nativeResetStagingRules()
 
         var adsCount = 0
         var trackersCount = 0
         var oemCount = 0
+        var socialCount = 0
         var malwareCount = 0
         var importedCount = 0
 
-        // Parse bundled default_blocklist.gz into categorized byte streams
         runCatching {
             val adsOut = ByteArrayOutputStream(512 * 1024)
             val trkOut = ByteArrayOutputStream(64 * 1024)
             val oemOut = ByteArrayOutputStream(16 * 1024)
+            val socOut = ByteArrayOutputStream(16 * 1024)
             val malOut = ByteArrayOutputStream(256 * 1024)
             var currentOut: ByteArrayOutputStream? = null
 
             val raw = runCatching { context.assets.open(DEFAULT_ASSET) }
                 .getOrElse { context.assets.open(DEFAULT_ASSET_UNPACKED) }
-            java.io.BufferedInputStream(raw, 16384).use { bis ->
+            BufferedInputStream(raw, 16384).use { bis ->
                 bis.mark(2)
                 val b0 = bis.read()
                 val b1 = bis.read()
@@ -58,6 +62,7 @@ class BlocklistRepository(
                             line == "[ads]" -> currentOut = adsOut
                             line == "[trackers]" -> currentOut = trkOut
                             line == "[oem]" -> currentOut = oemOut
+                            line == "[social]" -> currentOut = socOut
                             line == "[malware]" -> currentOut = malOut
                             else -> {
                                 currentOut?.let { out ->
@@ -70,30 +75,20 @@ class BlocklistRepository(
                 }
             }
 
-            if (adsOut.size() > 0) {
-                adsCount = NativeEngine.nativeAddBlocklistTextBytes(adsOut.toByteArray(), NativeEngine.CAT_ADS)
-            }
-            if (trkOut.size() > 0) {
-                trackersCount = NativeEngine.nativeAddBlocklistTextBytes(trkOut.toByteArray(), NativeEngine.CAT_TRACKERS)
-            }
-            if (oemOut.size() > 0) {
-                oemCount = NativeEngine.nativeAddBlocklistTextBytes(oemOut.toByteArray(), NativeEngine.CAT_OEM)
-            }
-            if (malOut.size() > 0) {
-                malwareCount = NativeEngine.nativeAddBlocklistTextBytes(malOut.toByteArray(), NativeEngine.CAT_MALWARE)
-            }
+            if (adsOut.size() > 0) adsCount = NativeEngine.nativeAddBlocklistTextBytes(adsOut.toByteArray(), NativeEngine.CAT_ADS)
+            if (trkOut.size() > 0) trackersCount = NativeEngine.nativeAddBlocklistTextBytes(trkOut.toByteArray(), NativeEngine.CAT_TRACKERS)
+            if (oemOut.size() > 0) oemCount = NativeEngine.nativeAddBlocklistTextBytes(oemOut.toByteArray(), NativeEngine.CAT_OEM)
+            if (socOut.size() > 0) socialCount = NativeEngine.nativeAddBlocklistTextBytes(socOut.toByteArray(), NativeEngine.CAT_SOCIAL)
+            if (malOut.size() > 0) malwareCount = NativeEngine.nativeAddBlocklistTextBytes(malOut.toByteArray(), NativeEngine.CAT_MALWARE)
         }
 
-        // Load user-imported local hosts / Adblock .txt files (treated as custom block)
         for (name in prefs.importedListNames.value) {
             val file = File(listsDir, name)
             if (file.isFile && file.length() in 1L..MAX_IMPORT_BYTES) {
-                val bytes = file.readBytes()
-                importedCount += NativeEngine.nativeAddBlocklistTextBytes(bytes, NativeEngine.CAT_USER_BLOCK)
+                importedCount += NativeEngine.nativeAddBlocklistTextBytes(file.readBytes(), NativeEngine.CAT_USER_BLOCK)
             }
         }
 
-        // Manual global blocklist / allowlist
         val userBlock = prefs.globalBlocklist.value
         if (userBlock.isNotEmpty()) {
             NativeEngine.nativeAddDomains(userBlock.toTypedArray(), NativeEngine.CAT_USER_BLOCK)
@@ -103,18 +98,32 @@ class BlocklistRepository(
             NativeEngine.nativeAddDomains(userAllow.toTypedArray(), NativeEngine.CAT_USER_ALLOW)
         }
 
-        // Per-app domain overrides
         for (ov in prefs.appDomainRules.value) {
             NativeEngine.nativeAddAppDomainRule(ov.uid, ov.domain, ov.isAllow)
         }
 
-        // Current per-app firewall flags
-        val appRules = prefs.appRules.value
-        if (appRules.isNotEmpty()) {
-            val uids = IntArray(appRules.size)
-            val flags = ByteArray(appRules.size)
+        // Merge active Break-Glass (10-min temporary allow) entries as temporary allow overrides!
+        val mergedAppRules = prefs.appRules.value.toMutableMap()
+        val now = System.currentTimeMillis()
+        for (bg in prefs.breakGlass.value) {
+            if (bg.expiresAtMs <= now) continue
+            if (bg.domain.isNotEmpty()) {
+                if (bg.uid >= 0) {
+                    NativeEngine.nativeAddAppDomainRule(bg.uid, bg.domain, true)
+                } else {
+                    NativeEngine.nativeAddDomains(arrayOf(bg.domain), NativeEngine.CAT_USER_ALLOW)
+                }
+            } else if (bg.uid >= 0) {
+                val cur = mergedAppRules[bg.uid] ?: AppRuleFlags()
+                mergedAppRules[bg.uid] = cur.copy(bypassVpn = true)
+            }
+        }
+
+        if (mergedAppRules.isNotEmpty()) {
+            val uids = IntArray(mergedAppRules.size)
+            val flags = ByteArray(mergedAppRules.size)
             var idx = 0
-            for ((uid, f) in appRules) {
+            for ((uid, f) in mergedAppRules) {
                 uids[idx] = uid
                 flags[idx] = f.toBitmask()
                 idx++
@@ -127,6 +136,7 @@ class BlocklistRepository(
             ads = adsCount,
             trackers = trackersCount,
             oem = oemCount,
+            social = socialCount,
             malware = malwareCount,
             imported = importedCount
         )
@@ -168,6 +178,6 @@ class BlocklistRepository(
     companion object {
         private const val DEFAULT_ASSET = "default_blocklist.gz"
         private const val DEFAULT_ASSET_UNPACKED = "default_blocklist"
-        private const val MAX_IMPORT_BYTES = 8L * 1024L * 1024L // 8 MB safety cap
+        private const val MAX_IMPORT_BYTES = 8L * 1024L * 1024L
     }
 }

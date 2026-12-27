@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.net.Inet4Address
+import java.net.Inet6Address
 
 class NetworkStateMonitor(
     context: Context,
@@ -60,9 +61,10 @@ class NetworkStateMonitor(
         val lp = cm.getLinkProperties(activeNet)
 
         // Exclude our own VPN interface when inspecting physical transport & system DNS
-        val underlying = findPhysicalNetwork(caps) ?: activeNet
-        val pCaps = if (underlying != activeNet) cm.getNetworkCapabilities(underlying) else caps
-        val pLp = if (underlying != activeNet) cm.getLinkProperties(underlying) else lp
+        val underlying = findPhysicalNetwork(caps)
+        val physicalNet = underlying ?: activeNet
+        val pCaps = if (physicalNet != activeNet) cm.getNetworkCapabilities(physicalNet) else caps
+        val pLp = if (physicalNet != activeNet) cm.getLinkProperties(physicalNet) else lp
 
         val kind = when {
             pCaps == null -> NetworkKind.OFFLINE
@@ -80,11 +82,14 @@ class NetworkStateMonitor(
             NetworkKind.CELLULAR -> if (isRoaming) "Mobile (Roaming)" else "Mobile Data"
         }
 
-        val dnsServers = pLp?.dnsServers
-            ?.filter { it.hostAddress != null && it.hostAddress != "10.111.222.2" }
-            ?.sortedBy { if (it is Inet4Address) 0 else 1 }
-            ?.mapNotNull { it.hostAddress }
-            ?: emptyList()
+        val dnsV4 = ArrayList<String>(2)
+        val dnsV6 = ArrayList<String>(2)
+        pLp?.dnsServers?.forEach { addr ->
+            val host = addr.hostAddress ?: return@forEach
+            if (host == "10.111.222.2") return@forEach
+            if (addr is Inet4Address) dnsV4.add(host)
+            else if (addr is Inet6Address) dnsV6.add(host.substringBefore('%'))
+        }
 
         val privateDnsActive = pLp?.isPrivateDnsActive == true
         val privateDnsHost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -96,9 +101,11 @@ class NetworkStateMonitor(
             label = label,
             isMetered = isMetered,
             isRoaming = isRoaming,
-            systemDnsServers = dnsServers,
+            systemDnsV4 = dnsV4,
+            systemDnsV6 = dnsV6,
             isPrivateDnsActive = privateDnsActive,
-            privateDnsServerName = privateDnsHost
+            privateDnsServerName = privateDnsHost,
+            underlyingNetwork = if (physicalNet != activeNet || caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true) physicalNet else null
         )
     }
 

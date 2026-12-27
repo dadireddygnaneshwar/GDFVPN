@@ -129,6 +129,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        app.controller.isUiVisible = true
+    }
+
+    override fun onStop() {
+        app.controller.isUiVisible = false
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -160,6 +170,8 @@ class MainActivity : ComponentActivity() {
 
                 val settings by app.prefs.settings.collectAsState()
                 val appRules by app.prefs.appRules.collectAsState()
+                val observeStartTimes by app.prefs.observeStartTimes.collectAsState()
+                val breakGlassEntries by app.prefs.breakGlass.collectAsState()
                 val globalAllow by app.prefs.globalAllowlist.collectAsState()
                 val globalBlock by app.prefs.globalBlocklist.collectAsState()
                 val appDomainRules by app.prefs.appDomainRules.collectAsState()
@@ -187,8 +199,7 @@ class MainActivity : ComponentActivity() {
                     val prev = app.prefs.appRules.value[uid] ?: AppRuleFlags()
                     app.prefs.setAppRule(uid, flags)
                     if (stats.isRunning) {
-                        if (prev.bypassVpn != flags.bypassVpn) {
-                            // Bypassing an app requires rebuilding the TUN disallowed-app list
+                        if (prev.bypassVpn != flags.bypassVpn || settings.engineMode == com.netpulse.guard.model.FirewallMode.LITE_BLACKHOLE) {
                             NetPulseVpnService.sendAction(this@MainActivity, NetPulseVpnService.ACTION_RESTART)
                         } else {
                             NetPulseVpnService.sendAction(this@MainActivity, NetPulseVpnService.ACTION_UPDATE_APP_RULES)
@@ -225,6 +236,7 @@ class MainActivity : ComponentActivity() {
                                 sparkline = sparkline,
                                 events = events,
                                 ghostRanking = ghostRanking,
+                                breakGlassEntries = breakGlassEntries,
                                 activeFilter = activeFilter,
                                 onSelectFilter = {
                                     activeFilter = it
@@ -253,6 +265,28 @@ class MainActivity : ComponentActivity() {
                                     reloadRulesIfNeeded()
                                     Toast.makeText(this@MainActivity, "Allowed $d for app", Toast.LENGTH_SHORT).show()
                                 },
+                                onAllowBreakGlass = { uid, d, label ->
+                                    app.prefs.addBreakGlass(uid, d, label, 10 * 60_000L)
+                                    if (stats.isRunning) {
+                                        if (d.isEmpty()) {
+                                            NetPulseVpnService.sendAction(this@MainActivity, NetPulseVpnService.ACTION_RESTART)
+                                        } else {
+                                            reloadRulesIfNeeded()
+                                        }
+                                    }
+                                    Toast.makeText(this@MainActivity, "Temporarily allowed $label for 10 min", Toast.LENGTH_SHORT).show()
+                                },
+                                onRemoveBreakGlass = { bg ->
+                                    app.prefs.removeBreakGlass(bg)
+                                    if (stats.isRunning) {
+                                        if (bg.domain.isEmpty()) {
+                                            NetPulseVpnService.sendAction(this@MainActivity, NetPulseVpnService.ACTION_RESTART)
+                                        } else {
+                                            reloadRulesIfNeeded()
+                                        }
+                                    }
+                                    Toast.makeText(this@MainActivity, "Revoked Break-Glass for ${bg.label}", Toast.LENGTH_SHORT).show()
+                                },
                                 onCutAppBackground = { uid ->
                                     val cur = app.prefs.appRules.value[uid] ?: AppRuleFlags()
                                     updateAppRuleAction(uid, cur.copy(blockScreenOff = true))
@@ -267,6 +301,7 @@ class MainActivity : ComponentActivity() {
                             NavTab.APPS -> AppsMatrixScreen(
                                 apps = installedApps,
                                 appRules = appRules,
+                                observeStartTimes = observeStartTimes,
                                 appDomainRules = appDomainRules,
                                 blockedByUid = blockedByUid,
                                 bgChatterByUid = bgChatterByUid,
@@ -282,6 +317,17 @@ class MainActivity : ComponentActivity() {
                                 onRemoveAppDomainRule = { uid, d ->
                                     app.prefs.removeAppDomainRule(uid, d)
                                     reloadRulesIfNeeded()
+                                },
+                                onApplyHardenedProfile = { uid, trackerDomains ->
+                                    trackerDomains.forEach { d -> app.prefs.setAppDomainRule(uid, d, false) }
+                                    val cur = app.prefs.appRules.value[uid] ?: AppRuleFlags()
+                                    updateAppRuleAction(uid, cur.copy(observeMode = false, blockScreenOff = true))
+                                    reloadRulesIfNeeded()
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Hardened profile applied (${trackerDomains.size} trackers blocked)",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                 },
                                 onBlockDomainGlobal = { d ->
                                     app.prefs.addGlobalBlock(d)

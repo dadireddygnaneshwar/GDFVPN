@@ -97,7 +97,7 @@ fun ShieldsScreen(
             )
         }
 
-        // 4 Category Shield Cards
+        // 5 Category Shield Cards
         item {
             ShieldToggleCard(
                 title = "Ads & Popups",
@@ -110,12 +110,22 @@ fun ShieldsScreen(
         }
         item {
             ShieldToggleCard(
-                title = "Analytics & App Trackers",
-                subtitle = "Firebase Analytics, AppsFlyer, Adjust, Meta Graph, Branch, telemetry SDKs",
+                title = "Analytics & Telemetry",
+                subtitle = "Firebase Analytics, AppsFlyer, Adjust, Branch, crash/metrics SDKs",
                 count = shieldCounts.trackers,
                 accent = WarningAmber,
                 enabled = (shieldMask and NativeEngine.CAT_TRACKERS) != 0,
                 onToggle = { onToggleShield(NativeEngine.CAT_TRACKERS) }
+            )
+        }
+        item {
+            ShieldToggleCard(
+                title = "Social Trackers",
+                subtitle = "Meta Graph/Pixel, TikTok, LinkedIn, X/Twitter, Pinterest, Snapchat beacons",
+                count = shieldCounts.social,
+                accent = RadarCyan,
+                enabled = (shieldMask and NativeEngine.CAT_SOCIAL) != 0,
+                onToggle = { onToggleShield(NativeEngine.CAT_SOCIAL) }
             )
         }
         item {
@@ -130,8 +140,8 @@ fun ShieldsScreen(
         }
         item {
             ShieldToggleCard(
-                title = "Malware & Phishing Domains",
-                subtitle = "Known phishing lures, droppers, and malicious redirectors",
+                title = "Malware & Crypto",
+                subtitle = "Known phishing lures, cryptominers, droppers, and malicious redirectors",
                 count = shieldCounts.malware,
                 accent = ShieldEmerald,
                 enabled = (shieldMask and NativeEngine.CAT_MALWARE) != 0,

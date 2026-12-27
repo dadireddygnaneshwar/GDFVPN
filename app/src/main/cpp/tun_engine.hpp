@@ -46,11 +46,22 @@ public:
     void stop() noexcept;
     bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
 
-    void setNetworkState(NetworkType type, const uint8_t upstreamDnsIp[16], bool isIpv6) noexcept;
+    void setNetworkState(
+        NetworkType type,
+        const uint8_t upstreamV4[4],
+        bool hasV4,
+        const uint8_t upstreamV6[16],
+        bool hasV6
+    ) noexcept;
     void setScreenState(bool isScreenOff, bool sleepShieldActive) noexcept;
-    void setConfig(bool blockQuic, bool blockIpv6Leaks, DnsBlockMode dnsBlockMode, uint8_t shieldMask) noexcept;
+    void setConfig(
+        bool blockQuic,
+        bool suppressIpv6Aaaa,
+        bool strictDnsGuard,
+        DnsBlockMode dnsBlockMode,
+        uint8_t shieldMask
+    ) noexcept;
 
-    // Staging API for rebuilding immutable RuleSnapshot cleanly off the hot thread.
     void resetStagingRules() noexcept;
     size_t addStagingTextBuffer(const char* data, size_t len, uint8_t categoryBit) noexcept;
     size_t addStagingGzBytes(const uint8_t* data, size_t len, uint8_t categoryBit) noexcept;
@@ -59,7 +70,6 @@ public:
     void setStagingAppRules(const int32_t* uids, const uint8_t* flags, size_t count) noexcept;
     size_t commitStagingRules() noexcept;
 
-    // Fast atomic update for per-app Wi-Fi / Cellular / Screen-Off toggles without reloading tries.
     void updateAppRulesLive(const int32_t* uids, const uint8_t* flags, size_t count) noexcept;
 
     size_t drainEventsInto(uint8_t* dst, size_t maxBytes) noexcept {
@@ -68,20 +78,25 @@ public:
 
     EngineStats getStats() const noexcept;
 
-    // Methods invoked from UdpProxy / TcpProxy on the engine thread (zero locks)
+    // Hot-path lock-free accessors (engine worker thread)
     EngineMode engineMode() const noexcept { return static_cast<EngineMode>(mode_.load(std::memory_order_relaxed)); }
     NetworkType networkType() const noexcept { return static_cast<NetworkType>(networkType_.load(std::memory_order_relaxed)); }
     bool isScreenOff() const noexcept { return isScreenOff_.load(std::memory_order_relaxed); }
     bool sleepShieldActive() const noexcept { return sleepShieldActive_.load(std::memory_order_relaxed); }
     bool blockQuic() const noexcept { return blockQuic_.load(std::memory_order_relaxed); }
-    bool blockIpv6Leaks() const noexcept { return blockIpv6Leaks_.load(std::memory_order_relaxed); }
+    bool suppressIpv6Aaaa() const noexcept { return suppressIpv6Aaaa_.load(std::memory_order_relaxed); }
+    bool strictDnsGuard() const noexcept { return strictDnsGuard_.load(std::memory_order_relaxed); }
     DnsBlockMode dnsBlockMode() const noexcept { return static_cast<DnsBlockMode>(dnsBlockMode_.load(std::memory_order_relaxed)); }
     uint8_t shieldMask() const noexcept { return shieldMask_.load(std::memory_order_relaxed); }
+    uint32_t policyEpoch() const noexcept { return policyEpoch_.load(std::memory_order_relaxed); }
 
-    void getUpstreamDns(uint8_t outIp[16], bool& outIsIpv6) const noexcept;
+    void getUpstreamDnsForFamily(bool preferIpv6, uint8_t outIp[16], bool& outIsIpv6) const noexcept;
     bool protectSocket(int fd) const noexcept;
     int32_t resolveUid(const ParsedPacket& parsed, uint64_t nowMs) noexcept;
+    uint8_t getAppFlags(int32_t uid) const noexcept;
     BlockAction evaluateAppPolicy(int32_t uid) const noexcept;
+    bool isAppObserveMode(int32_t uid) const noexcept;
+    bool isAppBypassed(int32_t uid) const noexcept;
     TrieMatch matchDomain(int32_t uid, std::string_view domain, bool& isAppOverride) const noexcept;
     ReverseDnsCache& reverseDns() noexcept { return reverseDns_; }
     void writeTun(const uint8_t* data, size_t len) noexcept;
@@ -120,14 +135,18 @@ private:
     std::atomic<uint8_t> networkType_{NET_WIFI};
     std::atomic<bool> isScreenOff_{false};
     std::atomic<bool> sleepShieldActive_{false};
-    std::atomic<bool> blockQuic_{true};
-    std::atomic<bool> blockIpv6Leaks_{true};
+    std::atomic<bool> blockQuic_{false};
+    std::atomic<bool> suppressIpv6Aaaa_{false}; // Default FALSE: true dual-stack 5G!
+    std::atomic<bool> strictDnsGuard_{false};
     std::atomic<uint8_t> dnsBlockMode_{DNS_BLOCK_ZERO_IP};
-    std::atomic<uint8_t> shieldMask_{CAT_ADS | CAT_TRACKERS | CAT_OEM | CAT_MALWARE};
+    std::atomic<uint8_t> shieldMask_{SHIELD_ALL_MASK};
+    std::atomic<uint32_t> policyEpoch_{1};
 
     mutable std::mutex dnsMutex_;
-    uint8_t upstreamDnsIp_[16]{1, 1, 1, 1};
-    bool upstreamDnsIsIpv6_ = false;
+    uint8_t upstreamDnsV4_[4]{1, 1, 1, 1};
+    bool hasUpstreamV4_ = true;
+    uint8_t upstreamDnsV6_[16]{};
+    bool hasUpstreamV6_ = false;
 
     std::mutex pendingMutex_;
     std::shared_ptr<RuleSnapshot> pendingSnapshot_;
@@ -135,16 +154,14 @@ private:
     bool hasPendingSnapshot_ = false;
     bool hasPendingAppFlags_ = false;
 
-    // Owned exclusively by engine worker thread (zero lock on hot packet path!)
     std::shared_ptr<RuleSnapshot> activeSnapshot_;
     std::vector<std::pair<int32_t, uint8_t>> liveAppFlagsSorted_;
 
-    // Staging builder (guarded by stagingMutex_)
     std::mutex stagingMutex_;
     std::shared_ptr<RuleSnapshot> stagingSnapshot_;
     std::vector<AppDomainOverride> stagingAppDomains_;
 
-    EventRing<1024> eventRing_;
+    EventRing<2048> eventRing_;
     ReverseDnsCache reverseDns_;
     UidCache uidCache_;
     UdpProxy* udpProxy_ = nullptr;

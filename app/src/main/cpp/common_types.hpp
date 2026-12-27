@@ -15,6 +15,7 @@ enum NetworkType : uint8_t {
 enum EngineMode : uint8_t {
     MODE_FULL_FIREWALL = 0,
     MODE_ECO_DNS_ONLY = 1,
+    MODE_LITE_BLACKHOLE = 2,
 };
 
 enum DnsBlockMode : uint8_t {
@@ -34,17 +35,21 @@ enum BlockAction : uint8_t {
     ACTION_BLOCKED_QUIC = 7,
     ACTION_BLOCKED_IPV6_LEAK = 8,
     ACTION_BLOCKED_APP_DOMAIN = 9,
+    ACTION_BLOCKED_STRICT_DNS = 10,
 };
 
 enum ShieldCategory : uint8_t {
     CAT_NONE = 0,
     CAT_ADS = 1 << 0,
-    CAT_TRACKERS = 1 << 1,
-    CAT_OEM = 1 << 2,
-    CAT_MALWARE = 1 << 3,
-    CAT_USER_BLOCK = 1 << 4,
-    CAT_USER_ALLOW = 1 << 5,
+    CAT_TRACKERS = 1 << 1,   // Analytics
+    CAT_OEM = 1 << 2,        // OEM Telemetry
+    CAT_MALWARE = 1 << 3,    // Malware / Crypto
+    CAT_SOCIAL = 1 << 4,     // Social Trackers
+    CAT_USER_BLOCK = 1 << 5,
+    CAT_USER_ALLOW = 1 << 6,
 };
+
+static constexpr uint8_t SHIELD_ALL_MASK = 0x1Fu;
 
 enum AppRuleFlag : uint8_t {
     RULE_NONE = 0,
@@ -53,6 +58,7 @@ enum AppRuleFlag : uint8_t {
     RULE_BLOCK_SCREEN_OFF = 1 << 2,
     RULE_SLEEP_EXEMPT = 1 << 3,
     RULE_BYPASS_APP = 1 << 4,
+    RULE_OBSERVE_MODE = 1 << 5,
 };
 
 enum EventFlag : uint8_t {
@@ -62,6 +68,8 @@ enum EventFlag : uint8_t {
     EVT_FLAG_IPV6 = 1 << 2,
     EVT_FLAG_DNS_QUERY = 1 << 3,
     EVT_FLAG_SNI_MATCH = 1 << 4,
+    EVT_FLAG_CNAME_BLOCK = 1 << 5,
+    EVT_FLAG_OBSERVE = 1 << 6,
 };
 
 static constexpr uint8_t PROTO_ICMP = 1;
@@ -145,6 +153,69 @@ inline void writeU16Be(uint8_t* p, uint16_t v) noexcept {
     p[1] = static_cast<uint8_t>(v & 0xFFu);
 }
 
+inline bool isIpv4MappedIpv6(const uint8_t ip[16]) noexcept {
+    for (int i = 0; i < 10; ++i) {
+        if (ip[i] != 0) return false;
+    }
+    return ip[10] == 0xFFu && ip[11] == 0xFFu;
+}
+
+inline void normalizeIp(const uint8_t inIp[16], bool inIsIpv6, uint8_t outIp[16], bool& outIsIpv6) noexcept {
+    std::memset(outIp, 0, 16);
+    if (inIsIpv6 && isIpv4MappedIpv6(inIp)) {
+        std::memcpy(outIp, inIp + 12, 4);
+        outIsIpv6 = false;
+    } else if (inIsIpv6) {
+        std::memcpy(outIp, inIp, 16);
+        outIsIpv6 = true;
+    } else {
+        std::memcpy(outIp, inIp, 4);
+        outIsIpv6 = false;
+    }
+}
+
+inline bool isPublicDohBootstrapIp(const uint8_t rawIp[16], bool rawIsIpv6) noexcept {
+    uint8_t ip[16]{};
+    bool isIpv6 = false;
+    normalizeIp(rawIp, rawIsIpv6, ip, isIpv6);
+
+    if (!isIpv6) {
+        const uint32_t v = readU32Be(ip);
+        switch (v) {
+            case 0x01010101u: // 1.1.1.1 Cloudflare
+            case 0x01000001u: // 1.0.0.1 Cloudflare
+            case 0x08080808u: // 8.8.8.8 Google
+            case 0x08080404u: // 8.8.4.4 Google
+            case 0x09090909u: // 9.9.9.9 Quad9
+            case 0x95707070u: // 149.112.112.112 Quad9
+            case 0x5E8C0E0Eu: // 94.140.14.14 AdGuard
+            case 0x5E8C0F0Fu: // 94.140.15.15 AdGuard
+            case 0x2D5A1C00u: // 45.90.28.0 NextDNS
+            case 0x2D5A1E00u: // 45.90.30.0 NextDNS
+            case 0xD043DEDEul: // 208.67.222.222 OpenDNS
+            case 0xD043DCDCul: // 208.67.220.220 OpenDNS
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static constexpr uint8_t kDohV6[][16] = {
+        {0x26,0x06,0x47,0x00,0x47,0x00,0,0,0,0,0,0,0,0,0x11,0x11}, // Cloudflare
+        {0x26,0x06,0x47,0x00,0x47,0x00,0,0,0,0,0,0,0,0,0x10,0x01}, // Cloudflare
+        {0x20,0x01,0x48,0x60,0x48,0x60,0,0,0,0,0,0,0,0,0x88,0x88}, // Google
+        {0x20,0x01,0x48,0x60,0x48,0x60,0,0,0,0,0,0,0,0,0x88,0x44}, // Google
+        {0x26,0x20,0x00,0xfe,0,0,0,0,0,0,0,0,0,0,0x00,0xfe},       // Quad9
+        {0x26,0x20,0x00,0xfe,0,0,0,0,0,0,0,0,0,0,0x00,0x09},       // Quad9
+        {0x2a,0x10,0x50,0xc0,0,0,0,0,0,0,0,0,0x0a,0xd1,0x00,0xff}, // AdGuard
+        {0x2a,0x10,0x50,0xc0,0,0,0,0,0,0,0,0,0x0a,0xd2,0x00,0xff}, // AdGuard
+    };
+    for (const auto& cand : kDohV6) {
+        if (std::memcmp(ip, cand, 16) == 0) return true;
+    }
+    return false;
+}
+
 inline void copyCStr(char* dst, size_t dstCap, const char* src, size_t srcLen) noexcept {
     if (dstCap == 0) return;
     size_t n = srcLen < (dstCap - 1) ? srcLen : (dstCap - 1);
@@ -155,8 +226,11 @@ inline void copyCStr(char* dst, size_t dstCap, const char* src, size_t srcLen) n
 }
 
 inline void formatIpAddress(const uint8_t ip[16], bool isIpv6, char out[40]) noexcept {
-    if (!isIpv6) {
-        const unsigned a = ip[0], b = ip[1], c = ip[2], d = ip[3];
+    uint8_t normIp[16]{};
+    bool normV6 = false;
+    normalizeIp(ip, isIpv6, normIp, normV6);
+    if (!normV6) {
+        const unsigned a = normIp[0], b = normIp[1], c = normIp[2], d = normIp[3];
         char* p = out;
         auto writeOctet = [&p](unsigned v) {
             if (v >= 100) {
@@ -180,7 +254,7 @@ inline void formatIpAddress(const uint8_t ip[16], bool isIpv6, char out[40]) noe
         char* p = out;
         for (int i = 0; i < 8; ++i) {
             if (i > 0) *p++ = ':';
-            uint16_t group = readU16Be(ip + i * 2);
+            uint16_t group = readU16Be(normIp + i * 2);
             bool started = false;
             for (int s = 12; s >= 0; s -= 4) {
                 uint8_t nib = static_cast<uint8_t>((group >> s) & 0xFu);

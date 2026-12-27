@@ -88,6 +88,7 @@ fun RadarScreen(
     sparkline: List<SparklineBucket>,
     events: List<RadarEvent>,
     ghostRanking: List<GhostPingSummary>,
+    breakGlassEntries: List<com.netpulse.guard.model.BreakGlassEntry>,
     activeFilter: RadarFilter,
     onSelectFilter: (RadarFilter) -> Unit,
     onToggleFirewall: () -> Unit,
@@ -97,6 +98,8 @@ fun RadarScreen(
     onAllowDomainGlobal: (String) -> Unit,
     onBlockDomainForApp: (Int, String) -> Unit,
     onAllowDomainForApp: (Int, String) -> Unit,
+    onAllowBreakGlass: (Int, String, String) -> Unit,
+    onRemoveBreakGlass: (com.netpulse.guard.model.BreakGlassEntry) -> Unit,
     onCutAppBackground: (Int) -> Unit,
     onInspectApp: (Int) -> Unit
 ) {
@@ -225,6 +228,45 @@ fun RadarScreen(
             ActivitySparklineCard(buckets = sparkline, isRunning = stats.isRunning)
         }
 
+        // Active 10-min Break-Glass Timers Banner
+        if (breakGlassEntries.isNotEmpty()) {
+            item {
+                val now = System.currentTimeMillis()
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    for (bg in breakGlassEntries) {
+                        val remMin = ((bg.expiresAtMs - now + 59_999L) / 60_000L).coerceAtLeast(1L)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(ShieldEmerald.copy(alpha = 0.12f))
+                                .border(1.dp, ShieldEmerald.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 11.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Break-Glass · ${bg.label} (${remMin}m left)",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ShieldEmerald,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(
+                                NetPulseIcons.Close,
+                                contentDescription = "Revoke",
+                                tint = TextSecondary,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clickable { onRemoveBreakGlass(bg) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // 3 Stat Tiles
         item {
             Row(
@@ -328,7 +370,7 @@ fun RadarScreen(
                     EmptyRadarCard(
                         title = if (stats.isRunning) "Monitoring quietly..." else "Firewall is paused",
                         subtitle = if (stats.isRunning) {
-                            "New DNS queries, TLS SNI checks, and blocked attempts appear here every 1.5s."
+                            "New DNS queries, TLS SNI checks, and blocked attempts appear here every 750ms while active."
                         } else {
                             "Tap ON to start the local no-root TUN engine. Zero traffic leaves this device through any VPN server."
                         }
@@ -442,6 +484,30 @@ fun RadarScreen(
                     }
                 }
 
+                if (evt.uid >= 0 || evt.domain.isNotBlank()) {
+                    Button(
+                        onClick = {
+                            if (evt.domain.isNotBlank()) {
+                                onAllowBreakGlass(evt.uid, evt.domain, evt.domain)
+                            } else {
+                                onAllowBreakGlass(evt.uid, "", evt.appName)
+                            }
+                            selectedEvent = null
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = ShieldEmerald.copy(alpha = 0.2f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (evt.domain.isNotBlank()) "Allow ${evt.domain} for 10 min" else "Allow ${evt.appName} for 10 min",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = ShieldEmerald,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
                 if (evt.uid >= 0) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
@@ -490,9 +556,11 @@ private fun SegmentTab(label: String, selected: Boolean, onClick: () -> Unit) {
 private fun EventRowCard(evt: RadarEvent, timeFmt: SimpleDateFormat, onClick: () -> Unit) {
     val accent = when {
         evt.isBlocked -> BlockedCrimson
+        evt.isObserve -> RadarCyan
         evt.isScreenOff -> WarningAmber
         else -> RadarCyan
     }
+    val catLabel = NativeEngine.categoryLabel(evt.category)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -512,7 +580,7 @@ private fun EventRowCard(evt: RadarEvent, timeFmt: SimpleDateFormat, onClick: ()
         )
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(
                     text = evt.appName,
                     fontSize = 12.5.sp,
@@ -523,28 +591,15 @@ private fun EventRowCard(evt: RadarEvent, timeFmt: SimpleDateFormat, onClick: ()
                     modifier = Modifier.weight(1f, fill = false)
                 )
                 if (evt.isScreenOff) {
-                    Text(
-                        text = "LOCKED",
-                        fontSize = 8.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = WarningAmber,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(WarningAmber.copy(alpha = 0.16f))
-                            .padding(horizontal = 4.dp, vertical = 1.dp)
-                    )
+                    MiniChip("LOCKED", WarningAmber)
                 }
-                if (evt.isSni) {
-                    Text(
-                        text = "SNI",
-                        fontSize = 8.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = RadarCyan,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(RadarCyan.copy(alpha = 0.14f))
-                            .padding(horizontal = 4.dp, vertical = 1.dp)
-                    )
+                if (evt.isCnameBlock) {
+                    MiniChip("CNAME", BlockedCrimson)
+                } else if (evt.isSni) {
+                    MiniChip("SNI", RadarCyan)
+                }
+                if (evt.isObserve) {
+                    MiniChip("OBS", ShieldEmerald)
                 }
             }
             Spacer(Modifier.height(2.dp))
@@ -556,13 +611,30 @@ private fun EventRowCard(evt: RadarEvent, timeFmt: SimpleDateFormat, onClick: ()
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                text = "${timeFmt.format(Date(evt.timestampMs))} · ${evt.protocolLabel}:${evt.dstPort} · ${formatBytes(evt.bytes)}",
-                style = MonoTabular.copy(fontSize = 10.sp, color = TextMuted)
+                text = "${timeFmt.format(Date(evt.timestampMs))} · ${evt.protocolLabel}:${evt.dstPort} · ${formatBytes(evt.bytes)}" +
+                    if (catLabel.isNotEmpty()) " · $catLabel" else "",
+                style = MonoTabular.copy(fontSize = 10.sp, color = TextMuted),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
         Spacer(Modifier.width(8.dp))
         ActionBadge(evt.action)
     }
+}
+
+@Composable
+private fun MiniChip(text: String, color: Color) {
+    Text(
+        text = text,
+        fontSize = 8.sp,
+        fontWeight = FontWeight.Bold,
+        color = color,
+        modifier = Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(color.copy(alpha = 0.16f))
+            .padding(horizontal = 4.dp, vertical = 1.dp)
+    )
 }
 
 @Composable
@@ -584,57 +656,71 @@ private fun ActionBadge(action: Int) {
 
 @Composable
 private fun GhostPingRow(gp: GhostPingSummary, onClick: () -> Unit) {
+    val scoreColor = when {
+        gp.isLikelyOsPush -> ShieldEmerald
+        gp.ghostScore >= 65 -> BlockedCrimson
+        gp.ghostScore >= 35 -> WarningAmber
+        else -> RadarCyan
+    }
+    val catLabel = NativeEngine.categoryLabel(gp.topCategory)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(PanelSlate)
-            .border(1.dp, WarningAmber.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+            .border(1.dp, scoreColor.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
             .clickable { onClick() }
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
-                .size(32.dp)
+                .size(34.dp)
                 .clip(CircleShape)
-                .background(WarningAmber.copy(alpha = 0.14f)),
+                .background(scoreColor.copy(alpha = 0.14f)),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                NetPulseIcons.ScreenOff,
-                contentDescription = null,
-                tint = WarningAmber,
-                modifier = Modifier.size(16.dp)
+            Text(
+                text = "${gp.ghostScore}",
+                style = MonoTabular.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold, color = scoreColor)
             )
         }
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = gp.appName,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = TextPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(
+                    text = gp.appName,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (gp.isLikelyOsPush) {
+                    MiniChip("OS PUSH", ShieldEmerald)
+                } else if (catLabel.isNotEmpty()) {
+                    MiniChip(catLabel.uppercase(), BlockedCrimson)
+                }
+            }
             Text(
                 text = gp.domain,
                 style = MonoTabular.copy(fontSize = 11.5.sp, color = RadarCyan),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            val fgText = gp.lastFgAgoMin?.let { " · idle ${it}m" } ?: ""
             Text(
-                text = "${gp.blockedCount} blocked · ${formatBytes(gp.totalBytes)}",
+                text = "${gp.blockedCount} blocked · ${formatBytes(gp.totalBytes)}$fgText",
                 style = MonoTabular.copy(fontSize = 10.sp, color = TextMuted)
             )
         }
         Column(horizontalAlignment = Alignment.End) {
             Text(
                 text = "${gp.attempts}×",
-                style = MonoTabular.copy(fontSize = 15.sp, fontWeight = FontWeight.Bold, color = WarningAmber)
+                style = MonoTabular.copy(fontSize = 14.sp, fontWeight = FontWeight.Bold, color = scoreColor)
             )
-            Text(text = "pings", fontSize = 9.5.sp, color = TextMuted)
+            Text(text = "score ${gp.ghostScore}", fontSize = 9.sp, color = TextMuted)
         }
     }
 }

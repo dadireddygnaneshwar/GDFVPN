@@ -18,27 +18,24 @@ jmethodID gLookupUidMethod = nullptr;
 thread_local JNIEnv* tEngineEnv = nullptr;
 netpulse::EngineContext gEngine;
 
-void parseIpLiteral(const char* ipStr, uint8_t outIp[16], bool& outIsIpv6) noexcept {
-    std::memset(outIp, 0, 16);
-    outIsIpv6 = false;
-    if (ipStr == nullptr || ipStr[0] == '\0') {
-        // Default safe upstream fallback: 1.1.1.1
-        outIp[0] = 1; outIp[1] = 1; outIp[2] = 1; outIp[3] = 1;
-        return;
-    }
+bool parseIpV4Literal(const char* ipStr, uint8_t outIp[4]) noexcept {
+    if (ipStr == nullptr || ipStr[0] == '\0') return false;
     in_addr v4{};
     if (inet_pton(AF_INET, ipStr, &v4) == 1) {
         std::memcpy(outIp, &v4, 4);
-        outIsIpv6 = false;
-        return;
+        return true;
     }
+    return false;
+}
+
+bool parseIpV6Literal(const char* ipStr, uint8_t outIp[16]) noexcept {
+    if (ipStr == nullptr || ipStr[0] == '\0') return false;
     in6_addr v6{};
     if (inet_pton(AF_INET6, ipStr, &v6) == 1) {
         std::memcpy(outIp, &v6, 16);
-        outIsIpv6 = true;
-        return;
+        return true;
     }
-    outIp[0] = 1; outIp[1] = 1; outIp[2] = 1; outIp[3] = 1;
+    return false;
 }
 
 void onEngineThreadStart(void*) {
@@ -167,7 +164,9 @@ Java_com_netpulse_guard_engine_NativeEngine_nativeStart(
 
     const auto engMode = (mode == netpulse::MODE_ECO_DNS_ONLY)
         ? netpulse::MODE_ECO_DNS_ONLY
-        : netpulse::MODE_FULL_FIREWALL;
+        : (mode == netpulse::MODE_LITE_BLACKHOLE
+            ? netpulse::MODE_LITE_BLACKHOLE
+            : netpulse::MODE_FULL_FIREWALL);
     bool ok = gEngine.start(static_cast<int>(tunFd), engMode, static_cast<int32_t>(selfUid), cb);
     if (!ok) {
         releaseServiceRef(env);
@@ -192,18 +191,24 @@ Java_com_netpulse_guard_engine_NativeEngine_nativeSetNetworkState(
     JNIEnv* env,
     jobject /*thiz*/,
     jint networkType,
-    jstring upstreamDns
+    jstring upstreamDnsV4,
+    jstring upstreamDnsV6
 ) {
-    uint8_t ip[16]{};
-    bool isIpv6 = false;
-    if (upstreamDns != nullptr) {
-        const char* chars = env->GetStringUTFChars(upstreamDns, nullptr);
-        parseIpLiteral(chars, ip, isIpv6);
-        env->ReleaseStringUTFChars(upstreamDns, chars);
-    } else {
-        parseIpLiteral(nullptr, ip, isIpv6);
+    uint8_t ip4[4]{};
+    uint8_t ip6[16]{};
+    bool has4 = false;
+    bool has6 = false;
+    if (upstreamDnsV4 != nullptr) {
+        const char* chars = env->GetStringUTFChars(upstreamDnsV4, nullptr);
+        has4 = parseIpV4Literal(chars, ip4);
+        env->ReleaseStringUTFChars(upstreamDnsV4, chars);
     }
-    gEngine.setNetworkState(static_cast<netpulse::NetworkType>(networkType), ip, isIpv6);
+    if (upstreamDnsV6 != nullptr) {
+        const char* chars = env->GetStringUTFChars(upstreamDnsV6, nullptr);
+        has6 = parseIpV6Literal(chars, ip6);
+        env->ReleaseStringUTFChars(upstreamDnsV6, chars);
+    }
+    gEngine.setNetworkState(static_cast<netpulse::NetworkType>(networkType), ip4, has4, ip6, has6);
 }
 
 JNIEXPORT void JNICALL
@@ -221,15 +226,17 @@ Java_com_netpulse_guard_engine_NativeEngine_nativeSetConfig(
     JNIEnv*,
     jobject /*thiz*/,
     jboolean blockQuic,
-    jboolean blockIpv6Leaks,
+    jboolean suppressIpv6Aaaa,
+    jboolean strictDnsGuard,
     jint dnsBlockMode,
     jint shieldMask
 ) {
     gEngine.setConfig(
         blockQuic == JNI_TRUE,
-        blockIpv6Leaks == JNI_TRUE,
+        suppressIpv6Aaaa == JNI_TRUE,
+        strictDnsGuard == JNI_TRUE,
         static_cast<netpulse::DnsBlockMode>(dnsBlockMode),
-        static_cast<uint8_t>(shieldMask & 0x0F)
+        static_cast<uint8_t>(shieldMask & netpulse::SHIELD_ALL_MASK)
     );
 }
 

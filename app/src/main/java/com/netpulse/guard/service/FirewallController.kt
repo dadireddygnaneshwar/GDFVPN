@@ -3,7 +3,6 @@ package com.netpulse.guard.service
 import com.netpulse.guard.data.BlocklistRepository
 import com.netpulse.guard.data.PrefsStore
 import com.netpulse.guard.data.RadarDatabase
-import com.netpulse.guard.engine.NativeEngine
 import com.netpulse.guard.model.EngineStatsSnapshot
 import com.netpulse.guard.model.GhostPingSummary
 import com.netpulse.guard.model.NetworkSnapshot
@@ -52,6 +51,16 @@ class FirewallController(
     private val _topGhostPings = MutableStateFlow<List<GhostPingSummary>>(emptyList())
     val topGhostPings: StateFlow<List<GhostPingSummary>> = _topGhostPings.asStateFlow()
 
+    @Volatile
+    var isUiVisible: Boolean = true
+        set(value) {
+            field = value
+            if (value) refreshFromDatabase(activeFilter)
+        }
+
+    @Volatile
+    var isScreenInteractive: Boolean = true
+
     private var activeFilter = RadarFilter.ALL
 
     fun refreshFromDatabase(filter: RadarFilter = activeFilter) {
@@ -81,6 +90,7 @@ class FirewallController(
     }
 
     fun updateEngineStats(arr: LongArray) {
+        if (!isUiVisible || !isScreenInteractive) return
         val cur = _stats.value
         _stats.value = cur.copy(
             packetsIn = arr[0],
@@ -99,6 +109,8 @@ class FirewallController(
 
     fun notifyNewEvents(newEvents: List<RadarEvent>) {
         if (newEvents.isEmpty()) return
+        // Pause Live Feed chart and list redraws when screen is off or UI is backgrounded!
+        if (!isUiVisible || !isScreenInteractive) return
         refreshFromDatabase(activeFilter)
     }
 
@@ -116,11 +128,4 @@ class FirewallController(
             _stats.value = _stats.value.copy(loadedDomains = count)
         }
     }
-
-    fun activeRuleCount(): Int =
-        _stats.value.loadedDomains +
-            prefs.globalBlocklist.value.size +
-            prefs.globalAllowlist.value.size +
-            prefs.appRules.value.size +
-            prefs.appDomainRules.value.size
 }

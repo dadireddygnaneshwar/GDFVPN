@@ -62,7 +62,7 @@ inline uint16_t checksumFinalize(uint32_t sum) noexcept {
 inline uint16_t ipv4HeaderChecksum(const uint8_t* ipHdr, size_t ihl) noexcept {
     uint32_t sum = 0;
     for (size_t i = 0; i + 1 < ihl; i += 2) {
-        if (i == 10) continue; // Skip checksum field
+        if (i == 10) continue;
         sum += (uint32_t(ipHdr[i]) << 8) | uint32_t(ipHdr[i + 1]);
     }
     return checksumFinalize(sum);
@@ -105,8 +105,8 @@ inline uint16_t parseTcpMssOption(const uint8_t* tcpHdr, size_t tcpHdrLen) noexc
     size_t pos = 20;
     while (pos < tcpHdrLen) {
         uint8_t kind = tcpHdr[pos];
-        if (kind == 0) break; // EOL
-        if (kind == 1) { ++pos; continue; } // NOP
+        if (kind == 0) break;
+        if (kind == 1) { ++pos; continue; }
         if (pos + 1 >= tcpHdrLen) break;
         uint8_t optLen = tcpHdr[pos + 1];
         if (optLen < 2 || pos + optLen > tcpHdrLen) break;
@@ -179,8 +179,8 @@ inline bool parseIpPacket(const uint8_t* pkt, size_t len, ParsedPacket& out) noe
 
         uint8_t nextHdr = pkt[6];
         size_t off = 40;
-        // Walk IPv6 extension headers with bounded loop
-        for (int i = 0; i < 6; ++i) {
+        // Walk IPv6 extension headers with bounded loop (Hop-by-Hop 0, Routing 43, Frag 44, AH 51, DestOpts 60)
+        for (int i = 0; i < 8; ++i) {
             if (nextHdr == 0 || nextHdr == 43 || nextHdr == 60) {
                 if (off + 8 > totalLen) return false;
                 uint8_t hdrExtLen = pkt[off + 1];
@@ -188,9 +188,21 @@ inline bool parseIpPacket(const uint8_t* pkt, size_t len, ParsedPacket& out) noe
                 if (off + extSize > totalLen) return false;
                 nextHdr = pkt[off];
                 off += extSize;
-            } else if (nextHdr == 44) {
+            } else if (nextHdr == 51) { // Authentication Header (AH): (len + 2) * 4 bytes
                 if (off + 8 > totalLen) return false;
-                out.isFragment = true;
+                uint8_t ahLen = pkt[off + 1];
+                size_t extSize = (size_t(ahLen) + 2u) * 4u;
+                if (off + extSize > totalLen) return false;
+                nextHdr = pkt[off];
+                off += extSize;
+            } else if (nextHdr == 44) { // Fragment Header
+                if (off + 8 > totalLen) return false;
+                const uint16_t fragOffFlags = readU16Be(pkt + off + 2);
+                const bool hasFragOffset = (fragOffFlags & 0xFFF8u) != 0;
+                const bool hasMoreFrags = (fragOffFlags & 0x0001u) != 0;
+                if (hasFragOffset || hasMoreFrags) {
+                    out.isFragment = true;
+                }
                 nextHdr = pkt[off];
                 off += 8;
             } else {
@@ -263,7 +275,7 @@ inline size_t buildTcpPacket(
     uint32_t ack,
     uint8_t flags,
     uint16_t window,
-    uint16_t mssOption, // >0 to include 4-byte MSS option (e.g. SYN-ACK)
+    uint16_t mssOption,
     const uint8_t* payload,
     size_t payloadLen,
     uint8_t* outBuf,
@@ -278,19 +290,19 @@ inline size_t buildTcpPacket(
     std::memset(outBuf, 0, ipHdrLen + tcpHdrLen);
 
     if (!isIpv6) {
-        outBuf[0] = 0x45; // IPv4, IHL=5
+        outBuf[0] = 0x45;
         writeU16Be(outBuf + 2, static_cast<uint16_t>(totalLen));
-        outBuf[6] = 0x40; // Don't Fragment
-        outBuf[8] = 64;   // TTL
+        outBuf[6] = 0x40;
+        outBuf[8] = 64;
         outBuf[9] = PROTO_TCP;
         std::memcpy(outBuf + 12, srcIp, 4);
         std::memcpy(outBuf + 16, dstIp, 4);
         writeU16Be(outBuf + 10, ipv4HeaderChecksum(outBuf, 20));
     } else {
-        outBuf[0] = 0x60; // IPv6
+        outBuf[0] = 0x60;
         writeU16Be(outBuf + 4, static_cast<uint16_t>(tcpHdrLen + payloadLen));
         outBuf[6] = PROTO_TCP;
-        outBuf[7] = 64; // Hop Limit
+        outBuf[7] = 64;
         std::memcpy(outBuf + 8, srcIp, 16);
         std::memcpy(outBuf + 24, dstIp, 16);
     }
@@ -303,8 +315,8 @@ inline size_t buildTcpPacket(
     tcp[13] = flags;
     writeU16Be(tcp + 14, window);
     if (mssOption > 0) {
-        tcp[20] = 2; // Kind = MSS
-        tcp[21] = 4; // Length = 4
+        tcp[20] = 2;
+        tcp[21] = 4;
         writeU16Be(tcp + 22, mssOption);
     }
     if (payloadLen > 0 && payload != nullptr) {
@@ -325,13 +337,15 @@ inline size_t buildSyntheticTcpRst(
     size_t outCap
 ) noexcept {
     if (!req.valid || req.protocol != PROTO_TCP) return 0;
-    // Reply from req.dst -> req.src with swapped ports
     uint32_t rstSeq = 0;
     uint32_t rstAck = 0;
-    uint8_t rstFlags = TCP_RST;
+    uint8_t rstFlags = TCP_RST | TCP_ACK;
     if ((req.tcpFlags & TCP_ACK) != 0 && (req.tcpFlags & TCP_SYN) == 0) {
         rstSeq = req.tcpAck;
-        rstFlags = TCP_RST;
+        uint32_t segLen = static_cast<uint32_t>(req.payloadLen);
+        if (req.tcpFlags & TCP_FIN) segLen += 1;
+        rstAck = req.tcpSeq + segLen;
+        rstFlags = (segLen > 0) ? (TCP_RST | TCP_ACK) : TCP_RST;
     } else {
         uint32_t segLen = static_cast<uint32_t>(req.payloadLen);
         if (req.tcpFlags & TCP_SYN) segLen += 1;
@@ -397,15 +411,16 @@ inline size_t buildUdpPacket(
     uint16_t csum = isIpv6
         ? transportChecksumIpv6(srcIp, dstIp, PROTO_UDP, udp, udpLen)
         : transportChecksumIpv4(srcIp, dstIp, PROTO_UDP, udp, udpLen);
-    if (isIpv6 && csum == 0) csum = 0xFFFFu; // RFC 8200
+    if (isIpv6 && csum == 0) csum = 0xFFFFu;
     writeU16Be(udp + 6, csum);
     return totalLen;
 }
 
-inline size_t buildIcmpPortUnreachable(
+inline size_t buildIcmpUnreachable(
     const uint8_t* origPkt,
     size_t origLen,
     const ParsedPacket& req,
+    bool adminProhibited,
     uint8_t* outBuf,
     size_t outCap
 ) noexcept {
@@ -424,7 +439,7 @@ inline size_t buildIcmpPortUnreachable(
         std::memcpy(outBuf + 16, req.srcIp, 4);
         writeU16Be(outBuf + 10, ipv4HeaderChecksum(outBuf, 20));
         outBuf[20] = 3; // Destination Unreachable
-        outBuf[21] = 3; // Port Unreachable
+        outBuf[21] = adminProhibited ? 13 : 3; // Admin Prohibited (13) or Port Unreachable (3)
         std::memcpy(outBuf + 28, origPkt, quoteLen);
         writeU16Be(outBuf + 22, checksumFinalize(checksumAdd(0, outBuf + 20, icmpLen)));
         return totalLen;
@@ -442,11 +457,21 @@ inline size_t buildIcmpPortUnreachable(
         std::memcpy(outBuf + 8, req.dstIp, 16);
         std::memcpy(outBuf + 24, req.srcIp, 16);
         outBuf[40] = 1; // Destination Unreachable
-        outBuf[41] = 4; // Port Unreachable
+        outBuf[41] = adminProhibited ? 1 : 4; // Admin Prohibited (1) or Port Unreachable (4)
         std::memcpy(outBuf + 48, origPkt, quoteLen);
         writeU16Be(outBuf + 42, transportChecksumIpv6(outBuf + 8, outBuf + 24, PROTO_ICMPV6, outBuf + 40, icmpLen));
         return totalLen;
     }
+}
+
+inline size_t buildIcmpPortUnreachable(
+    const uint8_t* origPkt,
+    size_t origLen,
+    const ParsedPacket& req,
+    uint8_t* outBuf,
+    size_t outCap
+) noexcept {
+    return buildIcmpUnreachable(origPkt, origLen, req, false, outBuf, outCap);
 }
 
 } // namespace netpulse

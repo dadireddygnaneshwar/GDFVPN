@@ -12,11 +12,12 @@ class EngineContext;
 class TcpProxy {
 public:
     static constexpr size_t kMaxSessions = 512;
+    static constexpr size_t kHashSize = 1024; // Power of 2, <= 50% load factor for O(1) lookup
     static constexpr size_t kToUpstreamCap = 4096;
     static constexpr size_t kSniPoolSlots = 32;
-    static constexpr size_t kSniBufCap = 2560; // Handles post-quantum TLS ClientHello
-    static constexpr uint64_t kEstablishedTimeoutMs = 300000; // 300s
-    static constexpr uint64_t kTransientTimeoutMs = 30000;    // 30s
+    static constexpr size_t kSniBufCap = 2560;
+    static constexpr uint64_t kEstablishedTimeoutMs = 120000; // 120s TCP idle timeout
+    static constexpr uint64_t kTransientTimeoutMs = 30000;    // 30s handshake/close timeout
 
     TcpProxy() = default;
     ~TcpProxy();
@@ -51,12 +52,15 @@ private:
         bool upstreamShutdownWr = false;
         bool wantEpollOut = false;
         bool wantEpollIn = false;
-        uint8_t sniSlot = 0xFF; // Index into sniPool_ when buffering fragmented ClientHello
+        uint8_t sniSlot = 0xFF;
         uint8_t evtFlags = 0;
 
         int fd = -1;
         int32_t uid = -1;
+        uint32_t cachedEpoch = 0;
+        BlockAction cachedAction = ACTION_ALLOWED;
         uint64_t lastActiveMs = 0;
+        FlowKey key{};
 
         uint8_t clientIp[16]{};
         uint8_t dstIp[16]{};
@@ -81,7 +85,14 @@ private:
         uint8_t data[kSniBufCap]{};
     };
 
-    size_t findSession(const ParsedPacket& parsed) const noexcept;
+    static constexpr uint16_t kEmpty = 0xFFFFu;
+    static constexpr uint16_t kTombstone = 0xFFFEu;
+
+    void hashReset() noexcept;
+    size_t hashFind(const FlowKey& key) const noexcept;
+    void hashInsert(const FlowKey& key, size_t slot) noexcept;
+    void hashRemove(const FlowKey& key) noexcept;
+
     size_t allocSession(uint64_t nowMs) noexcept;
     void closeSession(size_t idx, bool sendRstToClient) noexcept;
     void releaseSniSlot(Session& s) noexcept;
@@ -94,6 +105,7 @@ private:
     EngineContext* ctx_ = nullptr;
     int epollFd_ = -1;
     Session sessions_[kMaxSessions]{};
+    uint16_t hashTable_[kHashSize]{};
     SniBuffer sniPool_[kSniPoolSlots]{};
     size_t activeCount_ = 0;
     uint32_t issCounter_ = 0x4E500001u;

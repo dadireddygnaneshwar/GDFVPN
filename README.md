@@ -14,47 +14,48 @@ NetPulse Guard is a lightweight, no-root local Android firewall, ad/tracker doma
 ## Download
 
 Download the latest signed APK directly from this repository:
-- [`releases/NetPulseGuard-v1.0.0.apk`](https://github.com/dadireddygnaneshwar/GDFVPN/raw/main/releases/NetPulseGuard-v1.0.0.apk) (`3,308,001 bytes` / 3.15 MiB, `arm64-v8a` + `armeabi-v7a`)
-- Or browse [GitHub Releases](https://github.com/dadireddygnaneshwar/GDFVPN/releases/tag/v1.0.0).
+- [`releases/NetPulseGuard-v1.1.0.apk`](https://github.com/dadireddygnaneshwar/GDFVPN/raw/main/releases/NetPulseGuard-v1.1.0.apk) (`arm64-v8a` + `armeabi-v7a`, Android 10+)
+- Or browse [GitHub Releases](https://github.com/dadireddygnaneshwar/GDFVPN/releases/tag/v1.1.0).
 
-> **Note:** Release APKs in `v1.0.0` are signed with a local debug key for immediate sideloading via `adb install -r` or direct Android install. Replace `signingConfig` in [`app/build.gradle.kts`](app/build.gradle.kts) with your private keystore for production distribution.
+> **Note:** Release APKs are signed with a local debug key for immediate sideloading via `adb install -r` or direct Android install. Replace `signingConfig` in [`app/build.gradle.kts`](app/build.gradle.kts) with your private keystore for production distribution.
 
 ```bash
-adb install -r NetPulseGuard-v1.0.0.apk
+adb install -r NetPulseGuard-v1.1.0.apk
 ```
 
 ---
 
-## Key Features
+## Key Features (v1.1.0)
 
-### Dual-Mode Local TUN Engine (C++20 NDK)
-- **Full Firewall Mode (Default):** Routes `0.0.0.0/0` and `::/0` into the local TUN interface (`10.111.222.1/32`, virtual DNS `10.111.222.2`, MTU `1500`).
-  - Non-blocking `epoll` packet loop with wake-up `eventfd` for instant rule reloads and shutdown.
+### Adaptive Local TUN Engine (C++20 NDK)
+- **Full Engine (Default):** True dual-stack IPv4 + IPv6 (`0.0.0.0/0` & `::/0`) forwarding with `setUnderlyingNetworks()` for seamless Wi-Fi ↔ 5G handoffs.
+  - Non-blocking `epoll` packet loop with wake-up `eventfd`, **O(1) open-addressed 5-tuple flow hash tables**, per-flow `policyEpoch` caching, and bounded pools (512 TCP / 256 UDP; `30s` UDP / `120s` TCP idle timeouts).
   - Self-loop protection via `addDisallowedApplication(packageName)` and JNI `VpnService.protect(fd)` on every upstream socket.
-  - Per-flow UID attribution cached via `ConnectivityManager.getConnectionOwnerUid()` (zero per-packet JNI lookup overhead).
-  - Hard per-app Wi-Fi / Mobile Data / Screen-Off blocking (drops UDP, injects synthetic TCP `RST`).
-  - Passive zero-MITM TLS `ClientHello` SNI inspection on TCP 443.
-  - Optional **Block QUIC (UDP 443)** (returns ICMP Port Unreachable for clean TCP 443 fallback) and **Block IPv6 Leaks**.
-  - Spec-safe TCP proxy with `MSS=1360` clamping and bounded session pools (512 TCP / 256 UDP).
+  - Immediate UID attribution via `ConnectivityManager.getConnectionOwnerUid()` with IPv4-mapped IPv6 (`::ffff:x.x.x.x`) normalization, non-poisoning cache (never pins `-1`), and 15s `(localPort, proto)` burst fallback.
+  - Fast-fail rejects on every blocked path: synthetic TCP `RST+ACK`, ICMPv4/v6 **Admin Prohibited** (`3/13`, `1/1`) for policy blocks, **Port Unreachable** (`3/3`, `1/4`) for QUIC downgrade, and `TTL=60s` DNS responses with RFC 2308 negative SOA caching.
+  - Optional **IPv4-Only / Smart AAAA Suppression** (`NOERROR`/`NODATA` + 60s SOA on `AAAA` DNS queries instead of dropping IPv6 post-connect).
+  - Optional **QUIC Downgrade (`UDP:443`)** and **Strict DNS Guard** (`TCP/UDP:853` DoT/DoQ + public DoH bootstrap IPs).
+  - Passive zero-MITM TLS `ClientHello` SNI inspection on `TCP:443` and valid **CNAME Cloaking Defense** across 8-deep CNAME chains.
 - **Eco DNS-Only Mode:** Routes only virtual DNS (`10.111.222.2/32`) through TUN for ultra-low battery usage and full line speed.
+- **Lite Blackhole Mode:** Uses `addAllowedApplication()` for *only* blocked apps under the active transport (`Wi-Fi` vs `Mobile Data`) so allowed apps bypass VPN completely.
 
-### Offline Domain Filtering & Privacy
-- **Reverse-Domain Compressed Radix Trie (`domain_trie.cpp`):** Matches exact and wildcard subdomains with strict label-boundary safety (`doubleclick.net` matches `a.b.doubleclick.net`, never `notdoubleclick.net`). Benchmarked at **1.48 MB RAM for 55,000 domains**.
-- **Bundled Offline Starter Blocklist (`app/src/main/assets/default_blocklist.gz`):** 52,000 deduplicated domains across 4 toggleable shields:
-  - **Ads & Popups** (41,807)
-  - **Analytics & App Trackers** (2,026)
+### Offline Domain Filtering (5 Shields)
+- **Reverse-Domain Compressed Radix Trie (`domain_trie.cpp`):** Exact and wildcard subdomain matching with strict label-boundary safety. Benchmarked at **1.48 MB RAM** and **0.056 µs/lookup** across **55,000 domains**.
+- **Bundled Starter Blocklist (`app/src/main/assets/default_blocklist.gz`):** **52,011** deduplicated offline domains across 5 toggleable shields:
+  - **Ads & Popups** (41,739)
+  - **Analytics & Telemetry** (2,014)
   - **OEM & OS Telemetry** (167)
-  - **Malware & Phishing Domains** (8,000)
-- **DNS Interception & CNAME Cloaking Guard:** Synthesizes `0.0.0.0` / `::` (or `NXDOMAIN` / `REFUSED`) locally for `A`, `AAAA`, `HTTPS`/`SVCB` queries and caches resolved IPs in a fixed-size 1,024-entry reverse-DNS cache.
+  - **Social Trackers** (91)
+  - **Malware & Crypto** (8,000)
+- **TTL-Aware Reverse-DNS Cache:** Maps `A`/`AAAA` answers `IP -> (domain, expiresAtMs)` using DNS record TTLs so TCP/UDP/QUIC flows display accurate hostnames.
 - **Local Hosts / Adblock Import:** Offline `.txt` import via Storage Access Framework, plus Global Allow/Block lists and per-app domain overrides.
 
-### Silent-Traffic Radar & Live Monitors
-- **Lock-free SPSC Ring Buffer** drained every 1.5s into local **SQLite (WAL mode)** with auto-pruning (`24h` / `7d` retention, hard 50,000-row cap).
-- **Ghost Pings (Screen-Off Feed):** Highlights domains contacted while the screen is locked, ranked by attempt count and bytes.
-- **Global Sleep Shield** with configurable grace delay (`0s` / `30s` / `60s` / `180s`) and per-app exemptions.
-- **Private DNS Conflict Detector** with quick shortcut to system settings.
-- **Quick Settings Tile (`NetPulseTileService`)** and optional **Auto-Start on Boot (`BootReceiver`)**.
-- **Local Export:** Export radar logs (`.csv`) and firewall rules (`.json`) via Storage Access Framework.
+### Smart Radar & Controls
+- **Lock-free SPSC Ring Buffer (2048 slots):** Batches every `750 ms` while active/screen-on and throttles to `5 s` while locked/backgrounded (UI chart/list redraws paused when backgrounded or screen off).
+- **Behavioral Ghost Ping Detector:** Combines screen-off state, optional `UsageStatsManager` (`>15 min` foreground idle), burst attempts, tracker category, and OS-push discounting (`mtalk.google.com`, `fcm.googleapis.com`).
+- **Actionable Live Feed & 10-Min Break-Glass Timer:** Tap any event to allow an app or domain temporarily for 10 minutes (auto-reverts), block/allow globally or per app, or cut background data.
+- **Smart 24h Observe & Harden Mode (Per-App):** Passively logs domains, separates core endpoints from third-party trackers, and offers a one-tap **Apply Hardened Profile** action.
+- **Global Sleep Shield**, **Private DNS Conflict Detector**, **Quick Settings Tile**, **Boot Receiver**, and local CSV/JSON export.
 
 ---
 
@@ -62,7 +63,7 @@ adb install -r NetPulseGuard-v1.0.0.apk
 
 `android.permission.INTERNET` is declared **solely** so the local TUN engine can forward allowed apps' protected sockets and upstream DNS queries. The app itself makes zero background network requests, zero telemetry pings, and zero automatic downloads.
 
-Other permissions: `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS`, `RECEIVE_BOOT_COMPLETED`, `QUERY_ALL_PACKAGES`.
+Other permissions: `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS`, `RECEIVE_BOOT_COMPLETED`, `QUERY_ALL_PACKAGES`, and strictly optional `PACKAGE_USAGE_STATS` (graceful fallback if not granted).
 
 ---
 
@@ -71,7 +72,7 @@ Other permissions: `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE`, `FOREGROUND_SER
 Requirements: JDK 17+, Android SDK (`compileSdk 35`, `build-tools 35.0.0`), NDK `27.2.12479018`, CMake `3.22.1`.
 
 ```bash
-# Run native C++20 unit tests
+# Run native C++20 unit tests & 55k-domain benchmark
 g++ -std=c++20 -O3 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
   -Iapp/src/main/cpp \
   app/src/main/cpp/domain_trie.cpp \

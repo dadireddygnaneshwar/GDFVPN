@@ -173,7 +173,6 @@ void EngineContext::stop() noexcept {
         ::close(epollFd_);
         epollFd_ = -1;
     }
-    // Note: tunFd_ ownership stays with Kotlin ParcelFileDescriptor.close()
     tunFd_ = -1;
     activeTcpCount_.store(0, std::memory_order_relaxed);
     activeUdpCount_.store(0, std::memory_order_relaxed);
@@ -187,34 +186,80 @@ void EngineContext::wakeWorker() noexcept {
     }
 }
 
-void EngineContext::setNetworkState(NetworkType type, const uint8_t upstreamDnsIp[16], bool isIpv6) noexcept {
+void EngineContext::setNetworkState(
+    NetworkType type,
+    const uint8_t upstreamV4[4],
+    bool hasV4,
+    const uint8_t upstreamV6[16],
+    bool hasV6
+) noexcept {
     networkType_.store(static_cast<uint8_t>(type), std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(dnsMutex_);
-        std::memcpy(upstreamDnsIp_, upstreamDnsIp, 16);
-        upstreamDnsIsIpv6_ = isIpv6;
+        if (hasV4 && upstreamV4 != nullptr) {
+            std::memcpy(upstreamDnsV4_, upstreamV4, 4);
+            hasUpstreamV4_ = true;
+        } else {
+            hasUpstreamV4_ = false;
+        }
+        if (hasV6 && upstreamV6 != nullptr) {
+            std::memcpy(upstreamDnsV6_, upstreamV6, 16);
+            hasUpstreamV6_ = true;
+        } else {
+            hasUpstreamV6_ = false;
+        }
+        if (!hasUpstreamV4_ && !hasUpstreamV6_) {
+            upstreamDnsV4_[0] = 1; upstreamDnsV4_[1] = 1; upstreamDnsV4_[2] = 1; upstreamDnsV4_[3] = 1;
+            hasUpstreamV4_ = true;
+        }
     }
+    policyEpoch_.fetch_add(1, std::memory_order_relaxed);
     wakeWorker();
 }
 
 void EngineContext::setScreenState(bool isScreenOff, bool sleepShieldActive) noexcept {
     isScreenOff_.store(isScreenOff, std::memory_order_relaxed);
     sleepShieldActive_.store(sleepShieldActive, std::memory_order_relaxed);
+    policyEpoch_.fetch_add(1, std::memory_order_relaxed);
     wakeWorker();
 }
 
-void EngineContext::setConfig(bool blockQuic, bool blockIpv6Leaks, DnsBlockMode dnsBlockMode, uint8_t shieldMask) noexcept {
+void EngineContext::setConfig(
+    bool blockQuic,
+    bool suppressIpv6Aaaa,
+    bool strictDnsGuard,
+    DnsBlockMode dnsBlockMode,
+    uint8_t shieldMask
+) noexcept {
     blockQuic_.store(blockQuic, std::memory_order_relaxed);
-    blockIpv6Leaks_.store(blockIpv6Leaks, std::memory_order_relaxed);
+    suppressIpv6Aaaa_.store(suppressIpv6Aaaa, std::memory_order_relaxed);
+    strictDnsGuard_.store(strictDnsGuard, std::memory_order_relaxed);
     dnsBlockMode_.store(static_cast<uint8_t>(dnsBlockMode), std::memory_order_relaxed);
-    shieldMask_.store(shieldMask, std::memory_order_relaxed);
+    shieldMask_.store(static_cast<uint8_t>(shieldMask & SHIELD_ALL_MASK), std::memory_order_relaxed);
+    policyEpoch_.fetch_add(1, std::memory_order_relaxed);
     wakeWorker();
 }
 
-void EngineContext::getUpstreamDns(uint8_t outIp[16], bool& outIsIpv6) const noexcept {
+void EngineContext::getUpstreamDnsForFamily(bool preferIpv6, uint8_t outIp[16], bool& outIsIpv6) const noexcept {
     std::lock_guard<std::mutex> lock(dnsMutex_);
-    std::memcpy(outIp, upstreamDnsIp_, 16);
-    outIsIpv6 = upstreamDnsIsIpv6_;
+    std::memset(outIp, 0, 16);
+    if (preferIpv6 && hasUpstreamV6_) {
+        std::memcpy(outIp, upstreamDnsV6_, 16);
+        outIsIpv6 = true;
+        return;
+    }
+    if (hasUpstreamV4_) {
+        std::memcpy(outIp, upstreamDnsV4_, 4);
+        outIsIpv6 = false;
+        return;
+    }
+    if (hasUpstreamV6_) {
+        std::memcpy(outIp, upstreamDnsV6_, 16);
+        outIsIpv6 = true;
+        return;
+    }
+    outIp[0] = 1; outIp[1] = 1; outIp[2] = 1; outIp[3] = 1;
+    outIsIpv6 = false;
 }
 
 void EngineContext::resetStagingRules() noexcept {
@@ -232,7 +277,6 @@ size_t EngineContext::addStagingTextBuffer(const char* data, size_t len, uint8_t
 size_t EngineContext::addStagingGzBytes(const uint8_t* data, size_t len, uint8_t categoryBit) noexcept {
     if (data == nullptr || len == 0) return 0;
 
-    // Decompress gzip stream safely using zlib (windowBits = 16 + MAX_WBITS)
     z_stream strm{};
     strm.next_in = const_cast<Bytef*>(data);
     strm.avail_in = static_cast<uInt>(len);
@@ -254,7 +298,6 @@ size_t EngineContext::addStagingGzBytes(const uint8_t* data, size_t len, uint8_t
         }
         const size_t have = sizeof(chunk) - strm.avail_out;
         decompressed.append(chunk, have);
-        // Hard safety guard against malformed gzip bombs (> 16 MB uncompressed)
         if (decompressed.size() > 16u * 1024u * 1024u) {
             inflateEnd(&strm);
             return 0;
@@ -363,9 +406,11 @@ void EngineContext::applyPendingUpdatesOnWorker() noexcept {
         if (!gotFlags) {
             liveAppFlagsSorted_ = activeSnapshot_->appFlagsSorted;
         }
+        policyEpoch_.fetch_add(1, std::memory_order_relaxed);
     }
     if (gotFlags) {
         liveAppFlagsSorted_ = std::move(newFlags);
+        policyEpoch_.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -376,12 +421,13 @@ bool EngineContext::protectSocket(int fd) const noexcept {
 
 int32_t EngineContext::resolveUid(const ParsedPacket& parsed, uint64_t nowMs) noexcept {
     FlowKey key{};
-    std::memcpy(key.srcIp, parsed.srcIp, parsed.isIpv6 ? 16 : 4);
-    std::memcpy(key.dstIp, parsed.dstIp, parsed.isIpv6 ? 16 : 4);
+    bool normSrcV6 = false, normDstV6 = false;
+    normalizeIp(parsed.srcIp, parsed.isIpv6, key.srcIp, normSrcV6);
+    normalizeIp(parsed.dstIp, parsed.isIpv6, key.dstIp, normDstV6);
     key.srcPort = parsed.srcPort;
     key.dstPort = parsed.dstPort;
     key.protocol = parsed.protocol;
-    key.isIpv6 = parsed.isIpv6 ? 1 : 0;
+    key.isIpv6 = (normSrcV6 || normDstV6) ? 1 : 0;
 
     int32_t cachedUid = -1;
     if (uidCache_.lookup(key, nowMs, cachedUid)) {
@@ -389,39 +435,58 @@ int32_t EngineContext::resolveUid(const ParsedPacket& parsed, uint64_t nowMs) no
     }
 
     int32_t uid = -1;
-    if (cb_.lookupUid != nullptr) {
+    if (cb_.lookupUid != nullptr && (parsed.protocol == PROTO_TCP || parsed.protocol == PROTO_UDP)) {
         uid = cb_.lookupUid(
             cb_.userData,
             parsed.protocol,
-            parsed.isIpv6,
-            parsed.srcIp,
+            key.isIpv6 != 0,
+            key.srcIp,
             parsed.srcPort,
-            parsed.dstIp,
+            key.dstIp,
             parsed.dstPort
         );
     }
-    uidCache_.put(key, uid, nowMs);
-    return uid;
+
+    if (uid >= 0) {
+        uidCache_.put(key, uid, nowMs);
+        return uid;
+    }
+
+    // Fallback for ultra-short UDP/QUIC bursts where the socket closed before binder IPC returned
+    int32_t portUid = -1;
+    if (uidCache_.lookupPortHint(parsed.srcPort, parsed.protocol, nowMs, portUid)) {
+        return portUid;
+    }
+    return -1;
+}
+
+uint8_t EngineContext::getAppFlags(int32_t uid) const noexcept {
+    if (uid < 0 || liveAppFlagsSorted_.empty()) return RULE_NONE;
+    auto it = std::lower_bound(
+        liveAppFlagsSorted_.begin(),
+        liveAppFlagsSorted_.end(),
+        uid,
+        [](const std::pair<int32_t, uint8_t>& item, int32_t target) {
+            return item.first < target;
+        }
+    );
+    if (it != liveAppFlagsSorted_.end() && it->first == uid) {
+        return it->second;
+    }
+    return RULE_NONE;
+}
+
+bool EngineContext::isAppObserveMode(int32_t uid) const noexcept {
+    return (getAppFlags(uid) & RULE_OBSERVE_MODE) != 0;
+}
+
+bool EngineContext::isAppBypassed(int32_t uid) const noexcept {
+    return (getAppFlags(uid) & RULE_BYPASS_APP) != 0;
 }
 
 BlockAction EngineContext::evaluateAppPolicy(int32_t uid) const noexcept {
     if (uid < 0 || uid == selfUid_) return ACTION_ALLOWED;
-
-    uint8_t flags = RULE_NONE;
-    if (!liveAppFlagsSorted_.empty()) {
-        auto it = std::lower_bound(
-            liveAppFlagsSorted_.begin(),
-            liveAppFlagsSorted_.end(),
-            uid,
-            [](const std::pair<int32_t, uint8_t>& item, int32_t target) {
-                return item.first < target;
-            }
-        );
-        if (it != liveAppFlagsSorted_.end() && it->first == uid) {
-            flags = it->second;
-        }
-    }
-
+    const uint8_t flags = getAppFlags(uid);
     if ((flags & RULE_BYPASS_APP) != 0) return ACTION_ALLOWED;
 
     const NetworkType net = networkType();
@@ -435,8 +500,6 @@ BlockAction EngineContext::evaluateAppPolicy(int32_t uid) const noexcept {
         if ((flags & RULE_BLOCK_SCREEN_OFF) != 0) {
             return ACTION_BLOCKED_APP_SCREEN_OFF;
         }
-        // Global Sleep Shield only targets user apps (UID >= 10000) unless exempted,
-        // preserving critical OS/netd/DNS services.
         if (sleepShieldActive() && uid >= 10000 && (flags & RULE_SLEEP_EXEMPT) == 0) {
             return ACTION_BLOCKED_SLEEP_SHIELD;
         }
@@ -479,7 +542,7 @@ void EngineContext::recordEvent(
     } else {
         blockedFlows_.fetch_add(1, std::memory_order_relaxed);
         bytesBlocked_.fetch_add(bytes, std::memory_order_relaxed);
-        if (action == ACTION_BLOCKED_DNS_DOMAIN) {
+        if (action == ACTION_BLOCKED_DNS_DOMAIN || action == ACTION_BLOCKED_STRICT_DNS) {
             dnsBlocked_.fetch_add(1, std::memory_order_relaxed);
         } else if (action == ACTION_BLOCKED_SNI_DOMAIN) {
             sniBlocked_.fetch_add(1, std::memory_order_relaxed);
@@ -554,7 +617,6 @@ void EngineContext::workerLoop() noexcept {
                 applyPendingUpdatesOnWorker();
                 if (stopRequested_.load(std::memory_order_acquire)) break;
             } else if (kind == kFdKindTun) {
-                // Drain available packets from TUN
                 for (int burst = 0; burst < 64; ++burst) {
                     const ssize_t n = ::read(tunFd_, tunBuf, sizeof(tunBuf));
                     if (n < 0) {
@@ -567,6 +629,17 @@ void EngineContext::workerLoop() noexcept {
                     packetsIn_.fetch_add(1, std::memory_order_relaxed);
                     ParsedPacket parsed;
                     if (!parseIpPacket(tunBuf, static_cast<size_t>(n), parsed) || parsed.isFragment) {
+                        continue;
+                    }
+                    if (engineMode() == MODE_LITE_BLACKHOLE) {
+                        uint8_t rejectBuf[1600];
+                        if (parsed.protocol == PROTO_TCP) {
+                            const size_t rstLen = buildSyntheticTcpRst(parsed, rejectBuf, sizeof(rejectBuf));
+                            if (rstLen > 0) writeTun(rejectBuf, rstLen);
+                        } else if (parsed.protocol == PROTO_UDP) {
+                            const size_t icmpLen = buildIcmpUnreachable(tunBuf, static_cast<size_t>(n), parsed, true, rejectBuf, sizeof(rejectBuf));
+                            if (icmpLen > 0) writeTun(rejectBuf, icmpLen);
+                        }
                         continue;
                     }
                     if (parsed.protocol == PROTO_UDP) {

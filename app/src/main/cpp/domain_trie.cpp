@@ -425,7 +425,7 @@ TrieMatch DomainTrie::match(std::string_view queryDomain, uint8_t activeShieldMa
                 deepestOverrideCat = CAT_USER_BLOCK;
                 deepestOverrideDepth = pos;
             }
-            shieldHitMask |= static_cast<uint8_t>(m & 0x0Fu);
+            shieldHitMask |= static_cast<uint8_t>(m & SHIELD_ALL_MASK);
         }
     }
 
@@ -450,6 +450,7 @@ TrieMatch DomainTrie::match(std::string_view queryDomain, uint8_t activeShieldMa
         result.isBlocked = true;
         // Pick highest-priority shield category for display
         if (activeHit & CAT_MALWARE) result.effectiveCategory = CAT_MALWARE;
+        else if (activeHit & CAT_SOCIAL) result.effectiveCategory = CAT_SOCIAL;
         else if (activeHit & CAT_ADS) result.effectiveCategory = CAT_ADS;
         else if (activeHit & CAT_TRACKERS) result.effectiveCategory = CAT_TRACKERS;
         else if (activeHit & CAT_OEM) result.effectiveCategory = CAT_OEM;

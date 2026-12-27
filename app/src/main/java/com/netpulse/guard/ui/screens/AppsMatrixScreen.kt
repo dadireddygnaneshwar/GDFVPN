@@ -79,6 +79,7 @@ import kotlinx.coroutines.withContext
 fun AppsMatrixScreen(
     apps: List<AppInfo>,
     appRules: Map<Int, AppRuleFlags>,
+    observeStartTimes: Map<Int, Long>,
     appDomainRules: List<AppDomainRule>,
     blockedByUid: Map<Int, Int>,
     bgChatterByUid: Map<Int, Int>,
@@ -89,6 +90,7 @@ fun AppsMatrixScreen(
     onUpdateAppRule: (Int, AppRuleFlags) -> Unit,
     onSetAppDomainRule: (Int, String, Boolean) -> Unit,
     onRemoveAppDomainRule: (Int, String) -> Unit,
+    onApplyHardenedProfile: (Int, List<String>) -> Unit,
     onBlockDomainGlobal: (String) -> Unit
 ) {
     var query by remember { mutableStateOf("") }
@@ -114,6 +116,7 @@ fun AppsMatrixScreen(
                 AppsFilter.USER -> !app.isSystem
                 AppsFilter.SYSTEM -> app.isSystem
                 AppsFilter.BLOCKED -> rule.hasAnyBlock || rule.bypassVpn
+                AppsFilter.OBSERVING -> rule.observeMode
                 AppsFilter.CHATTIEST -> (bgChatterByUid[app.uid] ?: 0) > 0
             }
         }
@@ -323,6 +326,60 @@ fun AppsMatrixScreen(
                             onCheckedChange = { onUpdateAppRule(app.uid, rule.copy(sleepExempt = it)) },
                             colors = SwitchDefaults.colors(checkedTrackColor = ShieldEmerald)
                         )
+                    }
+                    HorizontalDivider(color = PanelStroke)
+                    var observeReport by remember(app.uid, rule.observeMode) {
+                        mutableStateOf<com.netpulse.guard.model.ObserveReport?>(null)
+                    }
+                    val observeSince = observeStartTimes[app.uid] ?: (System.currentTimeMillis() - 86_400_000L)
+                    LaunchedEffect(app.uid, rule.observeMode, observeSince) {
+                        if (rule.observeMode) {
+                            observeReport = withContext(Dispatchers.IO) {
+                                radarDb.queryObserveReport(app.uid, observeSince)
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("24h Observe & Harden Mode", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Logs domains passively and auto-separates trackers from core endpoints", fontSize = 11.sp, color = TextSecondary)
+                        }
+                        Switch(
+                            checked = rule.observeMode,
+                            onCheckedChange = { onUpdateAppRule(app.uid, rule.copy(observeMode = it)) },
+                            colors = SwitchDefaults.colors(checkedTrackColor = RadarCyan)
+                        )
+                    }
+                    if (rule.observeMode) {
+                        val rep = observeReport
+                        val elapsedHrs = ((System.currentTimeMillis() - observeSince) / 3_600_000L).coerceAtLeast(0L)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(RadarCyan.copy(alpha = 0.08f))
+                                .border(1.dp, RadarCyan.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                "Observing (${elapsedHrs}h / 24h) · ${rep?.coreDomains?.size ?: 0} core · ${rep?.trackerDomains?.size ?: 0} trackers",
+                                style = MonoTabular.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = RadarCyan)
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    val trackerList = rep?.trackerDomains?.map { it.domain } ?: emptyList()
+                                    onApplyHardenedProfile(app.uid, trackerList)
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Apply Hardened Profile", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = ShieldEmerald)
+                            }
+                        }
                     }
                 }
 

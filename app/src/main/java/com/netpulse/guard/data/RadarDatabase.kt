@@ -7,12 +7,17 @@ import com.netpulse.guard.engine.NativeEngine
 import com.netpulse.guard.model.AppDomainStats
 import com.netpulse.guard.model.AppTrafficBreakdown
 import com.netpulse.guard.model.GhostPingSummary
+import com.netpulse.guard.model.ObserveDomainItem
+import com.netpulse.guard.model.ObserveReport
 import com.netpulse.guard.model.RadarEvent
 import com.netpulse.guard.model.RadarFilter
 import com.netpulse.guard.model.SparklineBucket
+import com.netpulse.guard.monitor.UsageStatsHelper
 
 class RadarDatabase(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
+
+    private val appContext = context.applicationContext
 
     init {
         setWriteAheadLoggingEnabled(true)
@@ -83,7 +88,6 @@ class RadarDatabase(context: Context) :
             val cutoff = System.currentTimeMillis() - retentionHours.coerceAtLeast(1) * 3_600_000L
             db.delete("radar_events", "ts_ms < ?", arrayOf(cutoff.toString()))
 
-            // Hard cap at 50,000 rows so DB stays under 5 MB
             db.execSQL(
                 """
                 DELETE FROM radar_events WHERE id <= (
@@ -102,11 +106,12 @@ class RadarDatabase(context: Context) :
     }
 
     fun queryRecentEvents(filter: RadarFilter, limit: Int = 200): List<RadarEvent> {
+        val trackerMask = NativeEngine.CAT_TRACKERS or NativeEngine.CAT_OEM or NativeEngine.CAT_SOCIAL
         val where = when (filter) {
             RadarFilter.ALL -> null
             RadarFilter.BLOCKED -> "action != 0"
             RadarFilter.SCREEN_OFF -> "(flags & 1) != 0"
-            RadarFilter.TRACKERS -> "(category & ${NativeEngine.CAT_TRACKERS or NativeEngine.CAT_OEM}) != 0"
+            RadarFilter.TRACKERS -> "(category & $trackerMask) != 0"
         }
         val out = ArrayList<RadarEvent>(limit.coerceAtMost(200))
         readableDatabase.query(
@@ -185,7 +190,10 @@ class RadarDatabase(context: Context) :
 
     fun queryTopGhostPings(limit: Int = 50): List<GhostPingSummary> {
         val out = mutableListOf<GhostPingSummary>()
-        val since = System.currentTimeMillis() - 86_400_000L
+        val now = System.currentTimeMillis()
+        val since = now - 86_400_000L
+        val lastFgMap = UsageStatsHelper.queryLastForegroundMap(appContext)
+
         readableDatabase.rawQuery(
             """
             SELECT uid, pkg_name, app_name,
@@ -193,31 +201,76 @@ class RadarDatabase(context: Context) :
                    COUNT(*) AS attempts,
                    SUM(CASE WHEN action != 0 THEN 1 ELSE 0 END) AS blocked_cnt,
                    SUM(bytes) AS total_bytes,
-                   MAX(ts_ms) AS last_ts
+                   MAX(ts_ms) AS last_ts,
+                   MAX(category) AS top_cat
             FROM radar_events
             WHERE ts_ms >= ? AND (flags & 1) != 0
             GROUP BY uid, host
             ORDER BY attempts DESC, total_bytes DESC
             LIMIT ?
             """.trimIndent(),
-            arrayOf(since.toString(), limit.toString())
+            arrayOf(since.toString(), (limit * 2).toString())
         ).use { c ->
             while (c.moveToNext()) {
+                val pkg = c.getString(1)
+                val host = c.getString(3)
+                val attempts = c.getInt(4)
+                val blocked = c.getInt(5)
+                val topCat = c.getInt(8)
+                val lastFgMs = lastFgMap[pkg]
+                val fgAgoMin = if (lastFgMs != null && lastFgMs > 0L) {
+                    ((now - lastFgMs) / 60_000L).coerceAtLeast(0L)
+                } else null
+                val isOsPush = UsageStatsHelper.isLikelyOsPushHost(host)
+                val score = UsageStatsHelper.computeGhostScore(attempts, blocked, topCat, fgAgoMin, isOsPush)
                 out.add(
                     GhostPingSummary(
                         uid = c.getInt(0),
-                        packageName = c.getString(1),
+                        packageName = pkg,
                         appName = c.getString(2),
-                        domain = c.getString(3),
-                        attempts = c.getInt(4),
-                        blockedCount = c.getInt(5),
+                        domain = host,
+                        attempts = attempts,
+                        blockedCount = blocked,
                         totalBytes = c.getLong(6),
-                        lastSeenMs = c.getLong(7)
+                        lastSeenMs = c.getLong(7),
+                        ghostScore = score,
+                        isLikelyOsPush = isOsPush,
+                        lastFgAgoMin = fgAgoMin,
+                        topCategory = topCat
                     )
                 )
             }
         }
-        return out
+        return out.sortedWith(compareByDescending<GhostPingSummary> { it.ghostScore }.thenByDescending { it.attempts })
+            .take(limit)
+    }
+
+    fun queryObserveReport(uid: Int, sinceMs: Long): ObserveReport {
+        val core = mutableListOf<ObserveDomainItem>()
+        val trackers = mutableListOf<ObserveDomainItem>()
+        readableDatabase.rawQuery(
+            """
+            SELECT domain, MAX(category) AS cat, COUNT(*) AS cnt
+            FROM radar_events
+            WHERE uid = ? AND ts_ms >= ? AND domain != ''
+            GROUP BY domain
+            ORDER BY cnt DESC
+            LIMIT 80
+            """.trimIndent(),
+            arrayOf(uid.toString(), sinceMs.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val dom = c.getString(0)
+                val cat = c.getInt(1)
+                val cnt = c.getInt(2)
+                if ((cat and NativeEngine.SHIELD_ALL_MASK) != 0) {
+                    trackers.add(ObserveDomainItem(dom, cat, cnt))
+                } else {
+                    core.add(ObserveDomainItem(dom, 0, cnt))
+                }
+            }
+        }
+        return ObserveReport(uid, core, trackers)
     }
 
     fun queryAppBreakdown(uid: Int): AppTrafficBreakdown {
@@ -281,7 +334,7 @@ class RadarDatabase(context: Context) :
 
     fun querySparklineBuckets(bucketCount: Int = 20): List<SparklineBucket> {
         val now = System.currentTimeMillis()
-        val windowMs = 60_000L // 1 minute per bucket
+        val windowMs = 60_000L
         val startMs = now - bucketCount * windowMs
         val allowedArr = IntArray(bucketCount)
         val blockedArr = IntArray(bucketCount)
@@ -303,7 +356,7 @@ class RadarDatabase(context: Context) :
     fun exportCsv(): String {
         val events = queryRecentEvents(RadarFilter.ALL, limit = 5000)
         val sb = StringBuilder(events.size * 96 + 128)
-        sb.append("timestamp_ms,uid,package,app_name,domain,dst_ip,dst_port,protocol,action,category,screen_off,cellular,bytes\n")
+        sb.append("timestamp_ms,uid,package,app_name,domain,dst_ip,dst_port,protocol,action,category,screen_off,cellular,cname_block,observe,bytes\n")
         for (e in events) {
             sb.append(e.timestampMs).append(',')
                 .append(e.uid).append(',')
@@ -317,6 +370,8 @@ class RadarDatabase(context: Context) :
                 .append(NativeEngine.categoryLabel(e.category)).append(',')
                 .append(e.isScreenOff).append(',')
                 .append(e.isCellular).append(',')
+                .append(e.isCnameBlock).append(',')
+                .append(e.isObserve).append(',')
                 .append(e.bytes).append('\n')
         }
         return sb.toString()

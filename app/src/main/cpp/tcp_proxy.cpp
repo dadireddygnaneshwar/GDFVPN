@@ -30,16 +30,84 @@ inline uint8_t buildTcpEvtFlags(const EngineContext& ctx, bool isIpv6) noexcept 
     return f;
 }
 
+inline FlowKey makeFlowKey(const ParsedPacket& parsed) noexcept {
+    FlowKey k{};
+    bool s6 = false, d6 = false;
+    normalizeIp(parsed.srcIp, parsed.isIpv6, k.srcIp, s6);
+    normalizeIp(parsed.dstIp, parsed.isIpv6, k.dstIp, d6);
+    k.srcPort = parsed.srcPort;
+    k.dstPort = parsed.dstPort;
+    k.protocol = parsed.protocol;
+    k.isIpv6 = (s6 || d6) ? 1 : 0;
+    return k;
+}
+
 } // namespace
 
 TcpProxy::~TcpProxy() {
     closeAll();
 }
 
+void TcpProxy::hashReset() noexcept {
+    for (size_t i = 0; i < kHashSize; ++i) hashTable_[i] = kEmpty;
+}
+
+size_t TcpProxy::hashFind(const FlowKey& key) const noexcept {
+    const size_t mask = kHashSize - 1;
+    size_t idx = FlowKeyHash{}(key) & mask;
+    for (size_t step = 0; step < kHashSize; ++step) {
+        const uint16_t entry = hashTable_[idx];
+        if (entry == kEmpty) return kMaxSessions;
+        if (entry < kMaxSessions && sessions_[entry].state != State::CLOSED && sessions_[entry].key == key) {
+            return entry;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return kMaxSessions;
+}
+
+void TcpProxy::hashInsert(const FlowKey& key, size_t slot) noexcept {
+    const size_t mask = kHashSize - 1;
+    size_t idx = FlowKeyHash{}(key) & mask;
+    size_t firstTomb = kHashSize;
+    for (size_t step = 0; step < kHashSize; ++step) {
+        const uint16_t entry = hashTable_[idx];
+        if (entry == kEmpty) {
+            hashTable_[firstTomb < kHashSize ? firstTomb : idx] = static_cast<uint16_t>(slot);
+            return;
+        }
+        if (entry == kTombstone && firstTomb == kHashSize) {
+            firstTomb = idx;
+        } else if (entry < kMaxSessions && sessions_[entry].state != State::CLOSED && sessions_[entry].key == key) {
+            hashTable_[idx] = static_cast<uint16_t>(slot);
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+    if (firstTomb < kHashSize) {
+        hashTable_[firstTomb] = static_cast<uint16_t>(slot);
+    }
+}
+
+void TcpProxy::hashRemove(const FlowKey& key) noexcept {
+    const size_t mask = kHashSize - 1;
+    size_t idx = FlowKeyHash{}(key) & mask;
+    for (size_t step = 0; step < kHashSize; ++step) {
+        const uint16_t entry = hashTable_[idx];
+        if (entry == kEmpty) return;
+        if (entry < kMaxSessions && sessions_[entry].state != State::CLOSED && sessions_[entry].key == key) {
+            hashTable_[idx] = kTombstone;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
 void TcpProxy::init(EngineContext* ctx, int epollFd) noexcept {
     ctx_ = ctx;
     epollFd_ = epollFd;
     activeCount_ = 0;
+    hashReset();
 }
 
 void TcpProxy::releaseSniSlot(Session& s) noexcept {
@@ -55,6 +123,7 @@ void TcpProxy::closeSession(size_t idx, bool sendRstToClient) noexcept {
     Session& s = sessions_[idx];
     if (s.state == State::CLOSED) return;
 
+    hashRemove(s.key);
     if (sendRstToClient && ctx_ != nullptr) {
         sendControlSegment(s, TCP_RST | TCP_ACK, 0);
     }
@@ -74,6 +143,7 @@ void TcpProxy::closeAll() noexcept {
     for (size_t i = 0; i < kMaxSessions; ++i) {
         closeSession(i, false);
     }
+    hashReset();
     activeCount_ = 0;
 }
 
@@ -86,20 +156,6 @@ void TcpProxy::garbageCollect(uint64_t nowMs) noexcept {
             closeSession(i, true);
         }
     }
-}
-
-size_t TcpProxy::findSession(const ParsedPacket& parsed) const noexcept {
-    const size_t ipBytes = parsed.isIpv6 ? 16 : 4;
-    for (size_t i = 0; i < kMaxSessions; ++i) {
-        const Session& s = sessions_[i];
-        if (s.state != State::CLOSED && s.isIpv6 == parsed.isIpv6 &&
-            s.clientPort == parsed.srcPort && s.dstPort == parsed.dstPort &&
-            std::memcmp(s.clientIp, parsed.srcIp, ipBytes) == 0 &&
-            std::memcmp(s.dstIp, parsed.dstIp, ipBytes) == 0) {
-            return i;
-        }
-    }
-    return kMaxSessions;
 }
 
 size_t TcpProxy::allocSession(uint64_t nowMs) noexcept {
@@ -206,7 +262,6 @@ bool TcpProxy::processSniOrQueue(
     Session& s = sessions_[idx];
     if (payloadLen == 0) return true;
 
-    // Fast path: already checked SNI or non-443 flow
     if (s.sniChecked || s.dstPort != 443) {
         if (s.toUpOff > 0) {
             if (s.toUpOff < s.toUpLen) {
@@ -226,7 +281,6 @@ bool TcpProxy::processSniOrQueue(
         return flushToUpstream(idx, nowMs);
     }
 
-    // TLS SNI passive inspection path (Zero-MITM)
     const uint8_t* inspectPtr = payload;
     size_t inspectLen = payloadLen;
 
@@ -252,21 +306,21 @@ bool TcpProxy::processSniOrQueue(
                     std::memcpy(sniPool_[i].data, payload, copyN);
                     sniPool_[i].len = static_cast<uint16_t>(copyN);
                     s.sniSlot = i;
-                    return true; // Wait for next TLS ClientHello segment
+                    return true;
                 }
             }
-            // Pool busy: pass through without stalling
         } else {
             return true;
         }
     }
 
     s.sniChecked = true;
+    const bool observeMode = ctx_->isAppObserveMode(s.uid);
     if (res == SniResult::FOUND && sniLen > 0) {
         copyCStr(s.domain, sizeof(s.domain), sniHost, sniLen);
         bool isAppOverride = false;
         const TrieMatch match = ctx_->matchDomain(s.uid, std::string_view(sniHost, sniLen), isAppOverride);
-        if (match.isBlocked) {
+        if (match.isBlocked && (!observeMode || isAppOverride)) {
             ctx_->recordEvent(
                 nowMs, s.uid, s.clientPort, s.dstPort, PROTO_TCP,
                 isAppOverride ? ACTION_BLOCKED_APP_DOMAIN : ACTION_BLOCKED_SNI_DOMAIN,
@@ -277,17 +331,20 @@ bool TcpProxy::processSniOrQueue(
             closeSession(idx, true);
             return false;
         }
+        const uint8_t loggedFlags = static_cast<uint8_t>(
+            s.evtFlags | EVT_FLAG_SNI_MATCH | ((observeMode && match.isBlocked) ? EVT_FLAG_OBSERVE : 0)
+        );
         ctx_->recordEvent(
             nowMs, s.uid, s.clientPort, s.dstPort, PROTO_TCP,
-            ACTION_ALLOWED, CAT_NONE,
-            static_cast<uint8_t>(s.evtFlags | EVT_FLAG_SNI_MATCH),
+            ACTION_ALLOWED,
+            (observeMode && match.isBlocked) ? match.effectiveCategory : CAT_NONE,
+            loggedFlags,
             static_cast<uint32_t>(inspectLen), s.dstIp, s.isIpv6, sniHost
         );
     } else if (s.domain[0] != '\0') {
-        // Fallback: no SNI, check cached reverse-DNS domain
         bool isAppOverride = false;
         const TrieMatch match = ctx_->matchDomain(s.uid, s.domain, isAppOverride);
-        if (match.isBlocked) {
+        if (match.isBlocked && (!observeMode || isAppOverride)) {
             ctx_->recordEvent(
                 nowMs, s.uid, s.clientPort, s.dstPort, PROTO_TCP,
                 isAppOverride ? ACTION_BLOCKED_APP_DOMAIN : ACTION_BLOCKED_DNS_DOMAIN,
@@ -299,7 +356,6 @@ bool TcpProxy::processSniOrQueue(
         }
     }
 
-    // Flush buffered SNI bytes (if any) into upstream socket
     if (s.sniSlot < kSniPoolSlots) {
         SniBuffer& sb = sniPool_[s.sniSlot];
         const size_t copyN = sb.len < kToUpstreamCap ? sb.len : kToUpstreamCap;
@@ -326,9 +382,10 @@ void TcpProxy::handlePacket(
 ) noexcept {
     if (ctx_ == nullptr || !parsed.valid || parsed.protocol != PROTO_TCP) return;
 
-    const size_t existingIdx = findSession(parsed);
+    const FlowKey flowKey = makeFlowKey(parsed);
+    const size_t existingIdx = hashFind(flowKey);
+
     if (existingIdx == kMaxSessions) {
-        // Only handle new connections starting with SYN (without ACK)
         if ((parsed.tcpFlags & TCP_SYN) == 0 || (parsed.tcpFlags & TCP_ACK) != 0) {
             if ((parsed.tcpFlags & TCP_RST) == 0) {
                 const size_t rstLen = buildSyntheticTcpRst(parsed, txBuf_, sizeof(txBuf_));
@@ -341,15 +398,19 @@ void TcpProxy::handlePacket(
         const uint8_t evtFlags = buildTcpEvtFlags(*ctx_, parsed.isIpv6);
 
         char domainHint[128]{};
-        ctx_->reverseDns().lookup(parsed.dstIp, parsed.isIpv6, domainHint);
+        ctx_->reverseDns().lookup(parsed.dstIp, parsed.isIpv6, nowMs, domainHint);
 
-        // IPv6 leak shield: send RST immediately so apps fall back safely to IPv4
-        if (parsed.isIpv6 && ctx_->blockIpv6Leaks()) {
+        // True Dual-Stack IPv6: no blanket post-connect IPv6 drop!
+        // (Optional IPv4-only fallback happens cleanly via DNS AAAA NODATA suppression.)
+
+        // Strict DNS Guard: block TCP:853 (DoT) and public DoH bootstrap IPs on port 443
+        if (ctx_->strictDnsGuard() && !ctx_->isAppBypassed(uid) &&
+            (parsed.dstPort == 853 || (parsed.dstPort == 443 && isPublicDohBootstrapIp(parsed.dstIp, parsed.isIpv6)))) {
             const size_t rstLen = buildSyntheticTcpRst(parsed, txBuf_, sizeof(txBuf_));
             if (rstLen > 0) ctx_->writeTun(txBuf_, rstLen);
             ctx_->recordEvent(nowMs, uid, parsed.srcPort, parsed.dstPort, PROTO_TCP,
-                              ACTION_BLOCKED_IPV6_LEAK, CAT_NONE, evtFlags,
-                              static_cast<uint32_t>(rawLen), parsed.dstIp, true, domainHint);
+                              ACTION_BLOCKED_STRICT_DNS, CAT_NONE, evtFlags,
+                              static_cast<uint32_t>(rawLen), parsed.dstIp, parsed.isIpv6, domainHint);
             return;
         }
 
@@ -364,11 +425,12 @@ void TcpProxy::handlePacket(
             return;
         }
 
-        // Pre-block if destination IP maps via reverse-DNS to a blocked domain
+        // Pre-block if reverse-DNS maps to a blocked domain (unless Observe Mode)
         if (domainHint[0] != '\0') {
             bool isAppOv = false;
             const TrieMatch dm = ctx_->matchDomain(uid, domainHint, isAppOv);
-            if (dm.isBlocked) {
+            const bool observeMode = ctx_->isAppObserveMode(uid);
+            if (dm.isBlocked && (!observeMode || isAppOv)) {
                 const size_t rstLen = buildSyntheticTcpRst(parsed, txBuf_, sizeof(txBuf_));
                 if (rstLen > 0) ctx_->writeTun(txBuf_, rstLen);
                 ctx_->recordEvent(nowMs, uid, parsed.srcPort, parsed.dstPort, PROTO_TCP,
@@ -432,8 +494,11 @@ void TcpProxy::handlePacket(
         s.isIpv6 = parsed.isIpv6;
         s.fd = fd;
         s.uid = uid;
+        s.cachedEpoch = ctx_->policyEpoch();
+        s.cachedAction = ACTION_ALLOWED;
         s.evtFlags = evtFlags;
         s.lastActiveMs = nowMs;
+        s.key = flowKey;
         std::memcpy(s.clientIp, parsed.srcIp, 16);
         std::memcpy(s.dstIp, parsed.dstIp, 16);
         s.clientPort = parsed.srcPort;
@@ -458,6 +523,7 @@ void TcpProxy::handlePacket(
         }
         s.wantEpollOut = (s.state == State::SYN_SENT);
         s.wantEpollIn = (s.state == State::ESTABLISHED);
+        hashInsert(flowKey, slot);
         ++activeCount_;
 
         if (s.state == State::ESTABLISHED) {
@@ -473,7 +539,6 @@ void TcpProxy::handlePacket(
         return;
     }
 
-    // Existing session packet
     Session& s = sessions_[existingIdx];
     s.lastActiveMs = nowMs;
 
@@ -482,18 +547,15 @@ void TcpProxy::handlePacket(
         return;
     }
 
-    // Ignore duplicate SYN while connecting
     if ((parsed.tcpFlags & TCP_SYN) != 0) {
         return;
     }
 
-    // Update client's advertised receive window (unscaled 16-bit window)
     const uint32_t newWinEnd = parsed.tcpAck + static_cast<uint32_t>(parsed.tcpWindow);
     if (seqLt(s.clientWindowEnd, newWinEnd)) {
         s.clientWindowEnd = newWinEnd;
     }
 
-    // In FIN_WAIT, if client ACKs our FIN and has already sent its own FIN, session is done
     if (s.state == State::FIN_WAIT && parsed.tcpAck == s.serverNextSeq && s.clientFinReceived) {
         closeSession(existingIdx, false);
         return;
@@ -503,11 +565,14 @@ void TcpProxy::handlePacket(
         return;
     }
 
-    // Re-check app policy live in case user toggled firewall mid-connection!
-    const BlockAction liveAct = ctx_->evaluateAppPolicy(s.uid);
-    if (liveAct != ACTION_ALLOWED) {
+    // Policy decision cached per flow, only re-evaluated when policyEpoch changes!
+    if (s.cachedEpoch != ctx_->policyEpoch()) {
+        s.cachedAction = ctx_->evaluateAppPolicy(s.uid);
+        s.cachedEpoch = ctx_->policyEpoch();
+    }
+    if (s.cachedAction != ACTION_ALLOWED) {
         ctx_->recordEvent(nowMs, s.uid, s.clientPort, s.dstPort, PROTO_TCP,
-                          liveAct, CAT_NONE, buildTcpEvtFlags(*ctx_, s.isIpv6),
+                          s.cachedAction, CAT_NONE, buildTcpEvtFlags(*ctx_, s.isIpv6),
                           static_cast<uint32_t>(rawLen), s.dstIp, s.isIpv6, s.domain);
         closeSession(existingIdx, true);
         return;
@@ -515,7 +580,6 @@ void TcpProxy::handlePacket(
 
     bool needAck = false;
     if (parsed.payloadLen > 0) {
-        // Accept contiguous in-order segment (or trim overlap)
         if (parsed.tcpSeq == s.clientNextSeq) {
             const size_t freeCap = kToUpstreamCap - (s.toUpLen - s.toUpOff);
             const bool canAccept = (s.sniSlot < kSniPoolSlots) || (parsed.payloadLen <= freeCap);
@@ -523,11 +587,10 @@ void TcpProxy::handlePacket(
                 s.clientNextSeq += static_cast<uint32_t>(parsed.payloadLen);
                 needAck = true;
                 if (!processSniOrQueue(existingIdx, rawPkt + parsed.payloadOffset, parsed.payloadLen, nowMs)) {
-                    return; // Closed (e.g. blocked by SNI)
+                    return;
                 }
             }
         } else {
-            // Re-ACK expected sequence to trigger clean client retransmission
             needAck = true;
         }
     }
@@ -574,10 +637,8 @@ void TcpProxy::handleSocketEvent(size_t slotIdx, uint32_t events, uint64_t nowMs
         }
         s.state = State::ESTABLISHED;
         s.lastActiveMs = nowMs;
-        // Send SYN-ACK with clamped MSS=1360 to prevent fragmentation stalls
         sendControlSegment(s, TCP_SYN | TCP_ACK, MAX_TCP_MSS);
         s.serverNextSeq += 1;
-        // Ensure initial window stays valid after SYN seq consumption
         if (!seqLt(s.serverNextSeq, s.clientWindowEnd)) {
             s.clientWindowEnd = s.serverNextSeq + 16384u;
         }
@@ -594,7 +655,6 @@ void TcpProxy::handleSocketEvent(size_t slotIdx, uint32_t events, uint64_t nowMs
     }
 
     if ((events & (EPOLLIN | EPOLLHUP)) != 0 && !s.serverFinSent) {
-        // Limit burst per epoll tick for fairness across flows
         for (int burst = 0; burst < 4; ++burst) {
             const int32_t winAvail = static_cast<int32_t>(s.clientWindowEnd - s.serverNextSeq);
             if (winAvail <= 0) break;

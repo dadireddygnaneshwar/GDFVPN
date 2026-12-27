@@ -103,10 +103,10 @@ fun EngineSettingsScreen(
         item {
             Text("OPERATING MODE", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = TextMuted)
             Spacer(Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 EngineModeCard(
                     title = "Full Engine",
-                    subtitle = "Per-app hard block + DNS + TLS SNI + QUIC/IPv6 guard",
+                    subtitle = "Dual-stack + DNS + SNI + Live Feed",
                     selected = settings.engineMode == FirewallMode.FULL_FIREWALL,
                     accent = ShieldEmerald,
                     modifier = Modifier.weight(1f),
@@ -114,11 +114,19 @@ fun EngineSettingsScreen(
                 )
                 EngineModeCard(
                     title = "Eco DNS",
-                    subtitle = "Ultra-low battery virtual DNS only · full line speed",
+                    subtitle = "Virtual DNS only · full line speed",
                     selected = settings.engineMode == FirewallMode.ECO_DNS_ONLY,
                     accent = RadarCyan,
                     modifier = Modifier.weight(1f),
                     onClick = { onUpdateSettings { it.copy(engineMode = FirewallMode.ECO_DNS_ONLY) } }
+                )
+                EngineModeCard(
+                    title = "Lite Mode",
+                    subtitle = "Blocked apps only · min battery",
+                    selected = settings.engineMode == FirewallMode.LITE_BLACKHOLE,
+                    accent = WarningAmber,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onUpdateSettings { it.copy(engineMode = FirewallMode.LITE_BLACKHOLE) } }
                 )
             }
         }
@@ -127,19 +135,27 @@ fun EngineSettingsScreen(
         item {
             SettingsSectionCard("PROTECTION & PRIVACY") {
                 ToggleRow(
-                    title = "Block QUIC (UDP 443)",
-                    subtitle = "Sends ICMP Unreachable so browsers fall back to TCP 443 for SNI inspection",
+                    title = "QUIC Downgrade (UDP 443)",
+                    subtitle = "Fast-fails UDP:443 with ICMP Unreachable so apps downgrade to TCP:443 SNI inspection",
                     checked = settings.blockQuic,
                     accent = RadarCyan,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(blockQuic = v) } }
                 )
                 HorizontalDivider(color = PanelStroke)
                 ToggleRow(
-                    title = "Block IPv6 Leaks",
-                    subtitle = "Cleanly rejects non-DNS IPv6 flows so trackers fall back under IPv4 rules",
-                    checked = settings.blockIpv6Leaks,
+                    title = "IPv4-Only / Smart AAAA Suppression",
+                    subtitle = "Off = True Dual-Stack 5G. On = replies NODATA to DNS AAAA queries for instant IPv4 fallback",
+                    checked = settings.suppressIpv6Aaaa,
                     accent = ShieldEmerald,
-                    onCheckedChange = { v -> onUpdateSettings { it.copy(blockIpv6Leaks = v) } }
+                    onCheckedChange = { v -> onUpdateSettings { it.copy(suppressIpv6Aaaa = v) } }
+                )
+                HorizontalDivider(color = PanelStroke)
+                ToggleRow(
+                    title = "Strict DNS Guard (DoT / DoH)",
+                    subtitle = "Blocks TCP/UDP:853 and known public DoH bootstrap IPs for non-exempt apps",
+                    checked = settings.strictDnsGuard,
+                    accent = BlockedCrimson,
+                    onCheckedChange = { v -> onUpdateSettings { it.copy(strictDnsGuard = v) } }
                 )
                 HorizontalDivider(color = PanelStroke)
                 Row(
@@ -259,6 +275,14 @@ fun EngineSettingsScreen(
                     value = if (ignoringBattery) "Unrestricted" else "Optimized",
                     color = if (ignoringBattery) ShieldEmerald else WarningAmber
                 )
+                val hasUsage = remember {
+                    com.netpulse.guard.monitor.UsageStatsHelper.hasUsageAccess(context)
+                }
+                DiagRow(
+                    label = "Usage Access (Optional)",
+                    value = if (hasUsage) "Active (>15m scoring)" else "Off (Screen-off only)",
+                    color = if (hasUsage) ShieldEmerald else TextSecondary
+                )
                 DiagRow(
                     label = "Active Sessions",
                     value = "TCP ${stats.activeTcp} · UDP ${stats.activeUdp}",
@@ -275,24 +299,33 @@ fun EngineSettingsScreen(
                     color = TextPrimary
                 )
                 Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(
                         onClick = {
                             runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
                         },
                         modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(vertical = 7.dp)
+                        contentPadding = PaddingValues(vertical = 7.dp, horizontal = 4.dp)
                     ) {
-                        Text("Always-On VPN", fontSize = 11.sp, color = RadarCyan)
+                        Text("Always-On", fontSize = 10.5.sp, color = RadarCyan)
                     }
                     OutlinedButton(
                         onClick = {
                             runCatching { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
                         },
                         modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(vertical = 7.dp)
+                        contentPadding = PaddingValues(vertical = 7.dp, horizontal = 4.dp)
                     ) {
-                        Text("Battery Settings", fontSize = 11.sp, color = WarningAmber)
+                        Text("Battery", fontSize = 10.5.sp, color = WarningAmber)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            runCatching { context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }
+                        },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(vertical = 7.dp, horizontal = 4.dp)
+                    ) {
+                        Text("Usage", fontSize = 10.5.sp, color = ShieldEmerald)
                     }
                 }
             }
@@ -341,7 +374,7 @@ fun EngineSettingsScreen(
             ) {
                 Text("ABOUT", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = TextMuted)
                 Text(
-                    "NetPulse Guard v1.0.0",
+                    "NetPulse Guard v1.1.0",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = TextPrimary
