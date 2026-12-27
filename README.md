@@ -13,7 +13,9 @@ NetPulse Guard is a lightweight, no-root local Android firewall, ad/tracker doma
 
 ## Download
 
-Download the latest signed APK from [GitHub Releases](https://github.com/dadireddygnaneshwar/GDFVPN/releases/latest) (`NetPulseGuard-v1.0.0.apk`).
+Download the latest signed APK directly from this repository:
+- [`releases/NetPulseGuard-v1.0.0.apk`](https://github.com/dadireddygnaneshwar/GDFVPN/raw/main/releases/NetPulseGuard-v1.0.0.apk) (`3,308,001 bytes` / 3.15 MiB, `arm64-v8a` + `armeabi-v7a`)
+- Or browse [GitHub Releases](https://github.com/dadireddygnaneshwar/GDFVPN/releases/tag/v1.0.0).
 
 > **Note:** Release APKs in `v1.0.0` are signed with a local debug key for immediate sideloading via `adb install -r` or direct Android install. Replace `signingConfig` in [`app/build.gradle.kts`](app/build.gradle.kts) with your private keystore for production distribution.
 

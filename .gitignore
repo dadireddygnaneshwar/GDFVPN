@@ -6,6 +6,7 @@ build/
 app/build/
 app/.cxx/
 *.apk
+!releases/*.apk
 *.aab
 *.jks
 *.keystore
