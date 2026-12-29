@@ -1,0 +1,449 @@
+# etld+1 domain	entity_id
+# Meta (1)
+facebook.com	1
+facebook.net	1
+fb.com	1
+fb.me	1
+fbcdn.net	1
+fbsbx.com	1
+instagram.com	1
+cdninstagram.com	1
+whatsapp.com	1
+whatsapp.net	1
+threads.net	1
+messenger.com	1
+oculus.com	1
+meta.com	1
+# Google (2)
+google.com	2
+google.co.in	2
+google.co.uk	2
+googleapis.com	2
+gstatic.com	2
+googleusercontent.com	2
+youtube.com	2
+youtu.be	2
+ytimg.com	2
+ggpht.com	2
+googlevideo.com	2
+android.com	2
+gvt1.com	2
+gvt2.com	2
+gmail.com	2
+googlemail.com	2
+googleblog.com	2
+chromium.org	2
+firebase.com	2
+firebaseio.com	2
+firebaseapp.com	2
+app-measurement.com	2
+crashlytics.com	2
+doubleclick.net	2
+googlesyndication.com	2
+googleadservices.com	2
+google-analytics.com	2
+googletagmanager.com	2
+waze.com	2
+fitbit.com	2
+# Microsoft (3)
+microsoft.com	3
+microsoftonline.com	3
+live.com	3
+outlook.com	3
+office.com	3
+office365.com	3
+windows.com	3
+windows.net	3
+msn.com	3
+bing.com	3
+azure.com	3
+azureedge.net	3
+azurefd.net	3
+skype.com	3
+onedrive.com	3
+sharepoint.com	3
+xbox.com	3
+appcenter.ms	3
+visualstudio.com	3
+trafficmanager.net	3
+# Amazon (4)
+amazon.com	4
+amazon.in	4
+amazon.co.uk	4
+amazon.de	4
+amazon.co.jp	4
+amazonaws.com	4
+cloudfront.net	4
+primevideo.com	4
+media-amazon.com	4
+ssl-images-amazon.com	4
+amazon-adsystem.com	4
+audible.com	4
+audible.in	4
+goodreads.com	4
+amzn.to	4
+a2z.com	4
+# ByteDance (5)
+tiktok.com	5
+tiktokv.com	5
+tiktokcdn.com	5
+bytedance.com	5
+byteoversea.com	5
+ibytedtos.com	5
+capcut.com	5
+lemon8-app.com	5
+pangle.io	5
+pangleglobal.com	5
+# Apple (6)
+apple.com	6
+icloud.com	6
+mzstatic.com	6
+apple-cloudkit.com	6
+cdn-apple.com	6
+me.com	6
+itunes.com	6
+# Samsung (7)
+samsung.com	7
+samsungapps.com	7
+samsungcloud.com	7
+samsungosp.com	7
+samsungads.com	7
+samsungknox.com	7
+samsunghealth.com	7
+samsungrs.com	7
+samsungqbe.com	7
+# Xiaomi (8)
+xiaomi.com	8
+xiaomi.net	8
+mi.com	8
+miui.com	8
+mipay.com	8
+mijia.tech	8
+# OnePlus / OPPO (9)
+oneplus.com	9
+oneplus.net	9
+oppo.com	9
+oppomobile.com	9
+heytap.com	9
+heytapmobi.com	9
+heytapdl.com	9
+coloros.com	9
+# Vivo (10)
+vivo.com	10
+vivoglobal.com	10
+iqoo.com	10
+# Realme (11)
+realme.com	11
+realmemobile.com	11
+# Flipkart (12)
+flipkart.com	12
+flixcart.com	12
+fkapi.net	12
+ekartlogistics.com	12
+# Zomato (13)
+zomato.com	13
+zmtcdn.com	13
+hyperpure.com	13
+# Swiggy (14)
+swiggy.com	14
+swiggy.in	14
+swiggy.org	14
+swiggyops.de	14
+# NPCI / UPI (15)
+npci.org.in	15
+bhimupi.org.in	15
+rupay.co.in	15
+# Razorpay (16)
+razorpay.com	16
+# PhonePe (17)
+phonepe.com	17
+# Paytm (18)
+paytm.com	18
+paytm.in	18
+paytmpayments.com	18
+paytmmoney.com	18
+# PayU (19)
+payu.in	19
+payubiz.in	19
+payu.com	19
+# Cashfree (20)
+cashfree.com	20
+# BillDesk (21)
+billdesk.com	21
+# Stripe (22)
+stripe.com	22
+stripe.network	22
+# Cloudflare (23)
+cloudflare.com	23
+cloudflare.net	23
+cloudflare-dns.com	23
+cloudflareclient.com	23
+1dot1dot1dot1.com	23
+# Akamai (24)
+akamai.net	24
+akamaized.net	24
+edgekey.net	24
+edgesuite.net	24
+# Fastly (25)
+fastly.net	25
+fastlylb.net	25
+# Netflix (26)
+netflix.com	26
+nflxvideo.net	26
+nflximg.net	26
+nflxso.net	26
+nflxext.com	26
+# Spotify (27)
+spotify.com	27
+scdn.co	27
+spotifycdn.com	27
+pscdn.co	27
+# X / Twitter (28)
+twitter.com	28
+x.com	28
+twimg.com	28
+t.co	28
+# LinkedIn (29)
+linkedin.com	29
+licdn.com	29
+lnkd.in	29
+# Snapchat (30)
+snapchat.com	30
+sc-cdn.net	30
+snap.com	30
+# Telegram (31)
+telegram.org	31
+t.me	31
+telegram.me	31
+telegra.ph	31
+telesco.pe	31
+# Signal (32)
+signal.org	32
+whispersystems.org	32
+# Discord (33)
+discord.com	33
+discordapp.com	33
+discordapp.net	33
+discord.gg	33
+discord.media	33
+# Reddit (34)
+reddit.com	34
+redditmedia.com	34
+redditstatic.com	34
+redd.it	34
+# Uber (35)
+uber.com	35
+ubercdn.com	35
+ubereats.com	35
+# Ola (36)
+olacabs.com	36
+olaelectric.com	36
+olamoney.com	36
+# Meesho (37)
+meesho.com	37
+# Myntra (38)
+myntra.com	38
+myntassets.com	38
+# Reliance Jio (39)
+jio.com	39
+jiocinema.com	39
+jiosaavn.com	39
+jiomart.com	39
+ril.com	39
+# Bharti Airtel (40)
+airtel.in	40
+airtel.com	40
+wynk.in	40
+# HDFC (41)
+hdfcbank.com	41
+hdfc.com	41
+# ICICI (42)
+icicibank.com	42
+icici.com	42
+# SBI (43)
+sbi.co.in	43
+onlinesbi.sbi	43
+sbicard.com	43
+# Axis (44)
+axisbank.com	44
+# Kotak (45)
+kotak.com	45
+kotak811.com	45
+# Yahoo (46)
+yahoo.com	46
+yimg.com	46
+# Adobe (47)
+adobe.com	47
+adobe.io	47
+adobedtm.com	47
+omtrdc.net	47
+demdex.net	47
+# Oracle (48)
+oracle.com	48
+oraclecloud.com	48
+# Salesforce (49)
+salesforce.com	49
+force.com	49
+# Unity (50)
+unity3d.com	50
+unity.com	50
+# Epic (51)
+epicgames.com	51
+unrealengine.com	51
+# Mozilla (52)
+mozilla.org	52
+mozilla.com	52
+mozilla.net	52
+firefox.com	52
+# GitHub (53)
+github.com	53
+githubusercontent.com	53
+githubassets.com	53
+github.io	53
+# Proton (54)
+proton.me	54
+protonmail.com	54
+protonvpn.com	54
+# Dropbox (55)
+dropbox.com	55
+dropboxstatic.com	55
+dropboxusercontent.com	55
+# Zoom (56)
+zoom.us	56
+zoom.com	56
+# Hotstar (57)
+hotstar.com	57
+jiostar.com	57
+disneyplus.com	57
+# BookMyShow (58)
+bookmyshow.com	58
+bmscdn.com	58
+# CRED (59)
+cred.club	59
+# MakeMyTrip (60)
+makemytrip.com	60
+goibibo.com	60
+# Nykaa (61)
+nykaa.com	61
+# BigBasket (62)
+bigbasket.com	62
+# Blinkit (63)
+blinkit.com	63
+grofers.com	63
+# Duolingo (64)
+duolingo.com	64
+# Pinterest (65)
+pinterest.com	65
+pinimg.com	65
+# Twitch (66)
+twitch.tv	66
+ttvnw.net	66
+jtvnw.net	66
+# PayPal (67)
+paypal.com	67
+paypalobjects.com	67
+braintreegateway.com	67
+# Shopify (68)
+shopify.com	68
+myshopify.com	68
+shopifycdn.com	68
+# Alibaba (69)
+alibaba.com	69
+aliexpress.com	69
+aliyuncs.com	69
+alicdn.com	69
+# Tencent (70)
+tencent.com	70
+qq.com	70
+wechat.com	70
+# Huawei (71)
+huawei.com	71
+hicloud.com	71
+dbankcloud.com	71
+# Motorola (72)
+motorola.com	72
+# NVIDIA (73)
+nvidia.com	73
+geforce.com	73
+# Booking (74)
+booking.com	74
+bstatic.com	74
+# Airbnb (75)
+airbnb.com	75
+muscache.com	75
+# Zerodha (76)
+zerodha.com	76
+kite.trade	76
+# Groww (77)
+groww.in	77
+# Upstox (78)
+upstox.com	78
+# OpenAI (79)
+openai.com	79
+chatgpt.com	79
+oaistatic.com	79
+oaiusercontent.com	79
+# Anthropic (80)
+anthropic.com	80
+claude.ai	80
+# Slack (81)
+slack.com	81
+slack-edge.com	81
+slack-msgs.com	81
+# Atlassian (82)
+atlassian.com	82
+atlassian.net	82
+jira.com	82
+trello.com	82
+# Notion (83)
+notion.so	83
+notion.site	83
+# Wikipedia (84)
+wikipedia.org	84
+wikimedia.org	84
+# Steam (85)
+steampowered.com	85
+steamcommunity.com	85
+steamstatic.com	85
+# Truecaller (86)
+truecaller.com	86
+# Juspay (87)
+juspay.in	87
+# Gov India (88)
+gov.in	88
+nic.in	88
+digilocker.gov.in	88
+uidai.gov.in	88
+incometax.gov.in	88
+parivahan.gov.in	88
+# Public Banks (89)
+bankofbaroda.in	89
+canarabank.com	89
+pnbindia.in	89
+unionbankofindia.co.in	89
+indianbank.in	89
+idfcfirstbank.com	89
+federalbank.co.in	89
+yesbank.in	89
+indusind.com	89
+# Nothing (90)
+nothing.tech	90
+# Password managers (91)
+bitwarden.com	91
+1password.com	91
+# Nextcloud/Syncthing (92)
+nextcloud.com	92
+syncthing.net	92
+# Brave (93)
+brave.com	93
+# DuckDuckGo (94)
+duckduckgo.com	94
+# Vodafone Idea (95)
+myvi.in	95
+# Rapido (96)
+rapido.bike	96
+# Zepto (97)
+zeptonow.com	97
+zepto.co.in	97
+# Dream11 (98)
+dream11.com	98

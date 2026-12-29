@@ -3,6 +3,7 @@ package com.netpulse.guard.service
 import com.netpulse.guard.data.BlocklistRepository
 import com.netpulse.guard.data.PrefsStore
 import com.netpulse.guard.data.RadarDatabase
+import com.netpulse.guard.model.BreakageAlertItem
 import com.netpulse.guard.model.EngineStatsSnapshot
 import com.netpulse.guard.model.GhostPingSummary
 import com.netpulse.guard.model.NetworkSnapshot
@@ -51,6 +52,15 @@ class FirewallController(
     private val _topGhostPings = MutableStateFlow<List<GhostPingSummary>>(emptyList())
     val topGhostPings: StateFlow<List<GhostPingSummary>> = _topGhostPings.asStateFlow()
 
+    private val _activeAlerts = MutableStateFlow<List<BreakageAlertItem>>(emptyList())
+    val activeAlerts: StateFlow<List<BreakageAlertItem>> = _activeAlerts.asStateFlow()
+
+    private val _breakagesToday = MutableStateFlow(0)
+    val breakagesToday: StateFlow<Int> = _breakagesToday.asStateFlow()
+
+    private val _activeForegroundUid = MutableStateFlow(-1)
+    val activeForegroundUid: StateFlow<Int> = _activeForegroundUid.asStateFlow()
+
     @Volatile
     var isUiVisible: Boolean = true
         set(value) {
@@ -89,8 +99,31 @@ class FirewallController(
         _network.value = snap
     }
 
+    fun setActiveForegroundUid(uid: Int) {
+        if (uid >= 10000) {
+            _activeForegroundUid.value = uid
+        }
+    }
+
+    fun onNewAlerts(newAlerts: List<BreakageAlertItem>) {
+        if (newAlerts.isEmpty()) return
+        val cur = _activeAlerts.value.toMutableList()
+        var breakageInc = 0
+        for (a in newAlerts) {
+            if (a.kind == 1 || a.kind == 2) breakageInc++
+            cur.removeAll { it.uid == a.uid && it.domain == a.domain && it.kind == a.kind }
+            cur.add(0, a)
+        }
+        _activeAlerts.value = cur.take(12)
+        if (breakageInc > 0) _breakagesToday.value += breakageInc
+    }
+
+    fun dismissAlert(uid: Int, domain: String) {
+        _activeAlerts.value = _activeAlerts.value.filterNot { it.uid == uid && it.domain == domain }
+    }
+
     fun updateEngineStats(arr: LongArray) {
-        if (!isUiVisible || !isScreenInteractive) return
+        if (!isUiVisible || !isScreenInteractive || arr.size < 16) return
         val cur = _stats.value
         _stats.value = cur.copy(
             packetsIn = arr[0],
@@ -103,13 +136,16 @@ class FirewallController(
             dnsBlocked = arr[7],
             sniBlocked = arr[8],
             activeTcp = arr[10],
-            activeUdp = arr[11]
+            activeUdp = arr[11],
+            firstPartyAllowed = arr[12],
+            tier0Allowed = arr[13],
+            dgaFlagged = arr[14],
+            beaconsDetected = arr[15]
         )
     }
 
     fun notifyNewEvents(newEvents: List<RadarEvent>) {
         if (newEvents.isEmpty()) return
-        // Pause Live Feed chart and list redraws when screen is off or UI is backgrounded!
         if (!isUiVisible || !isScreenInteractive) return
         refreshFromDatabase(activeFilter)
     }
@@ -117,6 +153,8 @@ class FirewallController(
     fun clearRadarLogs() {
         scope.launch {
             radarDb.clearAll()
+            _activeAlerts.value = emptyList()
+            _breakagesToday.value = 0
             refreshFromDatabase(activeFilter)
         }
     }

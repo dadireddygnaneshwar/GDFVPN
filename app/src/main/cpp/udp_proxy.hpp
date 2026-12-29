@@ -37,6 +37,7 @@ private:
         bool isIpv6 = false;
         bool isDns = false;
         bool loggedOpen = false;
+        bool isTier0Push = false;
         int fd = -1;
         int32_t uid = -1;
         uint32_t cachedEpoch = 0;

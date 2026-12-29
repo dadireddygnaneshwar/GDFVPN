@@ -91,10 +91,28 @@ fun ShieldsScreen(
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                text = "${shieldCounts.total} offline domains indexed in the native reverse-domain radix trie.",
+                text = "${shieldCounts.total} tiered rules mapped zero-copy via POSIX mmap (rules_tiered.bin).",
                 fontSize = 11.5.sp,
                 color = TextSecondary
             )
+            if (shieldCounts.tier0 + shieldCounts.tier1 + shieldCounts.tier2 > 0) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(PanelSlate)
+                        .border(1.dp, PanelStroke, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("T0 Safe\n${shieldCounts.tier0}", style = MonoTabular.copy(fontSize = 10.sp, color = ShieldEmerald, lineHeight = 13.sp))
+                    Text("T1 Ads\n${shieldCounts.tier1}", style = MonoTabular.copy(fontSize = 10.sp, color = BlockedCrimson, lineHeight = 13.sp))
+                    Text("T2 3rd-P\n${shieldCounts.tier2}", style = MonoTabular.copy(fontSize = 10.sp, color = WarningAmber, lineHeight = 13.sp))
+                    Text("T3 Strict\n${shieldCounts.tier3}", style = MonoTabular.copy(fontSize = 10.sp, color = RadarCyan, lineHeight = 13.sp))
+                    Text("CDN\n${shieldCounts.cdnSkip}", style = MonoTabular.copy(fontSize = 10.sp, color = TextSecondary, lineHeight = 13.sp))
+                }
+            }
         }
 
         // 5 Category Shield Cards

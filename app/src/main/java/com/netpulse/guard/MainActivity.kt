@@ -167,16 +167,21 @@ class MainActivity : ComponentActivity() {
                 val events by app.controller.recentEvents.collectAsState()
                 val sparkline by app.controller.sparkline.collectAsState()
                 val ghostRanking by app.controller.topGhostPings.collectAsState()
+                val activeAlerts by app.controller.activeAlerts.collectAsState()
+                val breakagesToday by app.controller.breakagesToday.collectAsState()
+                val activeForegroundUid by app.controller.activeForegroundUid.collectAsState()
 
                 val settings by app.prefs.settings.collectAsState()
                 val appRules by app.prefs.appRules.collectAsState()
                 val observeStartTimes by app.prefs.observeStartTimes.collectAsState()
                 val breakGlassEntries by app.prefs.breakGlass.collectAsState()
+                val falsePositiveSuggestions by app.prefs.falsePositiveSuggestions.collectAsState()
                 val globalAllow by app.prefs.globalAllowlist.collectAsState()
                 val globalBlock by app.prefs.globalBlocklist.collectAsState()
                 val appDomainRules by app.prefs.appDomainRules.collectAsState()
                 val importedLists by app.prefs.importedListNames.collectAsState()
                 val shieldCounts by app.blocklists.shieldCounts.collectAsState()
+                var openRepairSignal by remember { mutableStateOf(intent?.getBooleanExtra(EXTRA_OPEN_REPAIR, false) == true) }
 
                 LaunchedEffect(Unit) {
                     installedApps = withContext(Dispatchers.IO) { app.appInfos.getInstalledApps() }
@@ -237,6 +242,14 @@ class MainActivity : ComponentActivity() {
                                 events = events,
                                 ghostRanking = ghostRanking,
                                 breakGlassEntries = breakGlassEntries,
+                                activeAlerts = activeAlerts,
+                                breakagesToday = breakagesToday,
+                                activeForegroundUid = activeForegroundUid,
+                                falsePositiveSuggestions = falsePositiveSuggestions,
+                                openRepairSignal = openRepairSignal,
+                                onConsumeRepairSignal = { openRepairSignal = false },
+                                radarDb = app.radarDb,
+                                appInfos = app.appInfos,
                                 activeFilter = activeFilter,
                                 onSelectFilter = {
                                     activeFilter = it
@@ -260,13 +273,25 @@ class MainActivity : ComponentActivity() {
                                     reloadRulesIfNeeded()
                                     Toast.makeText(this@MainActivity, "Blocked $d for app", Toast.LENGTH_SHORT).show()
                                 },
-                                onAllowDomainForApp = { uid, d ->
-                                    app.prefs.setAppDomainRule(uid, d, true)
+                                onAllowDomainForApp = { uid, d, selfHealed ->
+                                    app.prefs.setAppDomainRule(uid, d, true, selfHealed)
+                                    if (selfHealed) {
+                                        val pkg = app.appInfos.resolveUid(uid).first
+                                        app.prefs.recordScopedRepair(pkg, uid, d, "self_heal_ui")
+                                    }
                                     reloadRulesIfNeeded()
-                                    Toast.makeText(this@MainActivity, "Allowed $d for app", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        if (selfHealed) "Fixed $d for this app only" else "Allowed $d for app",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                 },
-                                onAllowBreakGlass = { uid, d, label ->
-                                    app.prefs.addBreakGlass(uid, d, label, 10 * 60_000L)
+                                onAllowBreakGlass = { uid, d, label, durMs ->
+                                    app.prefs.addBreakGlass(uid, d, label, durMs)
+                                    if (d.isNotEmpty() && uid >= 0) {
+                                        val pkg = app.appInfos.resolveUid(uid).first
+                                        app.prefs.recordScopedRepair(pkg, uid, d, "break_glass")
+                                    }
                                     if (stats.isRunning) {
                                         if (d.isEmpty()) {
                                             NetPulseVpnService.sendAction(this@MainActivity, NetPulseVpnService.ACTION_RESTART)
@@ -274,7 +299,7 @@ class MainActivity : ComponentActivity() {
                                             reloadRulesIfNeeded()
                                         }
                                     }
-                                    Toast.makeText(this@MainActivity, "Temporarily allowed $label for 10 min", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(this@MainActivity, "Temporarily allowed $label", Toast.LENGTH_SHORT).show()
                                 },
                                 onRemoveBreakGlass = { bg ->
                                     app.prefs.removeBreakGlass(bg)
@@ -286,6 +311,17 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                     Toast.makeText(this@MainActivity, "Revoked Break-Glass for ${bg.label}", Toast.LENGTH_SHORT).show()
+                                },
+                                onPromoteFalsePositive = { d ->
+                                    app.prefs.promoteFalsePositiveToGlobalAllow(d)
+                                    reloadRulesIfNeeded()
+                                    Toast.makeText(this@MainActivity, "Promoted $d to Global Allowlist", Toast.LENGTH_SHORT).show()
+                                },
+                                onDismissFalsePositive = { d ->
+                                    app.prefs.dismissFalsePositiveSuggestion(d)
+                                },
+                                onDismissAlert = { uid, dom ->
+                                    app.controller.dismissAlert(uid, dom)
                                 },
                                 onCutAppBackground = { uid ->
                                     val cur = app.prefs.appRules.value[uid] ?: AppRuleFlags()
@@ -375,6 +411,18 @@ class MainActivity : ComponentActivity() {
                                 settings = settings,
                                 network = network,
                                 stats = stats,
+                                installedApps = installedApps,
+                                appRules = appRules,
+                                appDomainRules = appDomainRules,
+                                onStartWatchSession = { uid ->
+                                    val cur = app.prefs.appRules.value[uid] ?: AppRuleFlags()
+                                    updateAppRuleAction(uid, cur.copy(observeMode = true))
+                                    app.controller.setActiveForegroundUid(uid)
+                                    if (stats.isRunning) {
+                                        com.netpulse.guard.engine.NativeEngine.nativeSetForegroundUid(uid)
+                                    }
+                                    Toast.makeText(this@MainActivity, "Watching app for 60s (auto-repair active)", Toast.LENGTH_SHORT).show()
+                                },
                                 onUpdateSettings = updateSettingsAction,
                                 onExportRulesJson = { exportJsonLauncher.launch("netpulse_rules.json") },
                                 onExportLogsCsv = { exportCsvLauncher.launch("netpulse_radar.csv") }
@@ -428,6 +476,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_START_VPN = "com.netpulse.guard.extra.START_VPN"
+        const val EXTRA_OPEN_REPAIR = "com.netpulse.guard.extra.OPEN_REPAIR"
     }
 }
 

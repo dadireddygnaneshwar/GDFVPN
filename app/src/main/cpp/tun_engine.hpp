@@ -9,8 +9,11 @@
 #include <thread>
 #include <vector>
 
+#include "anomaly_engine.hpp"
+#include "breakage_detector.hpp"
 #include "common_types.hpp"
 #include "event_ring.hpp"
+#include "offline_brain.hpp"
 #include "packet_headers.hpp"
 #include "reverse_dns_cache.hpp"
 #include "rule_snapshot.hpp"
@@ -46,6 +49,18 @@ public:
     void stop() noexcept;
     bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
 
+    // Zero-copy POSIX mmap asset bindings (safe to call before or after start)
+    bool mapRulesFd(int fd, int64_t off, int64_t len) noexcept;
+    bool mapEntitiesFd(int fd, int64_t off, int64_t len) noexcept;
+    bool mapAsnFd(int fd, int64_t off, int64_t len) noexcept;
+    bool mapBrainPaths(const char* rulesPath, const char* entitiesPath, const char* asnPath) noexcept;
+
+    const TieredRulesMap& tieredRules() const noexcept { return tieredRules_; }
+    const EntityGraphMap& entityGraph() const noexcept { return entityGraph_; }
+    const AsnIpMap& asnMap() const noexcept { return asnMap_; }
+    AnomalyEngine& anomalyEngine() noexcept { return anomalyEngine_; }
+    BreakageDetector& breakageDetector() noexcept { return breakageDetector_; }
+
     void setNetworkState(
         NetworkType type,
         const uint8_t upstreamV4[4],
@@ -54,6 +69,8 @@ public:
         bool hasV6
     ) noexcept;
     void setScreenState(bool isScreenOff, bool sleepShieldActive) noexcept;
+    void setActivityState(bool mediaActive, int32_t mediaUid, bool callActive, int32_t callUid) noexcept;
+    void setForegroundUid(int32_t uid) noexcept;
     void setConfig(
         bool blockQuic,
         bool suppressIpv6Aaaa,
@@ -66,14 +83,18 @@ public:
     size_t addStagingTextBuffer(const char* data, size_t len, uint8_t categoryBit) noexcept;
     size_t addStagingGzBytes(const uint8_t* data, size_t len, uint8_t categoryBit) noexcept;
     bool addStagingDomain(std::string_view domain, uint8_t categoryBit) noexcept;
-    bool addStagingAppDomain(int32_t uid, std::string_view domain, bool isAllow) noexcept;
+    bool addStagingAppDomain(int32_t uid, std::string_view domain, bool isAllow, bool isSelfHealed = false) noexcept;
     void setStagingAppRules(const int32_t* uids, const uint8_t* flags, size_t count) noexcept;
+    void addStagingAppMeta(int32_t uid, uint16_t entityId, uint8_t pkgFlags, std::string_view pkgName) noexcept;
     size_t commitStagingRules() noexcept;
 
     void updateAppRulesLive(const int32_t* uids, const uint8_t* flags, size_t count) noexcept;
 
     size_t drainEventsInto(uint8_t* dst, size_t maxBytes) noexcept {
         return eventRing_.popBatchInto(dst, maxBytes);
+    }
+    size_t drainAlertsInto(uint8_t* dst, size_t maxBytes) noexcept {
+        return alertRing_.popBatchInto(dst, maxBytes);
     }
 
     EngineStats getStats() const noexcept;
@@ -83,6 +104,10 @@ public:
     NetworkType networkType() const noexcept { return static_cast<NetworkType>(networkType_.load(std::memory_order_relaxed)); }
     bool isScreenOff() const noexcept { return isScreenOff_.load(std::memory_order_relaxed); }
     bool sleepShieldActive() const noexcept { return sleepShieldActive_.load(std::memory_order_relaxed); }
+    bool mediaActive() const noexcept { return mediaActive_.load(std::memory_order_relaxed); }
+    bool callActive() const noexcept { return callActive_.load(std::memory_order_relaxed); }
+    int32_t activeMediaUid() const noexcept { return activeMediaUid_.load(std::memory_order_relaxed); }
+    int32_t activeCallUid() const noexcept { return activeCallUid_.load(std::memory_order_relaxed); }
     bool blockQuic() const noexcept { return blockQuic_.load(std::memory_order_relaxed); }
     bool suppressIpv6Aaaa() const noexcept { return suppressIpv6Aaaa_.load(std::memory_order_relaxed); }
     bool strictDnsGuard() const noexcept { return strictDnsGuard_.load(std::memory_order_relaxed); }
@@ -94,13 +119,35 @@ public:
     bool protectSocket(int fd) const noexcept;
     int32_t resolveUid(const ParsedPacket& parsed, uint64_t nowMs) noexcept;
     uint8_t getAppFlags(int32_t uid) const noexcept;
-    BlockAction evaluateAppPolicy(int32_t uid) const noexcept;
+    const AppMetaEntry* getAppMeta(int32_t uid) const noexcept;
     bool isAppObserveMode(int32_t uid) const noexcept;
     bool isAppBypassed(int32_t uid) const noexcept;
+    bool isAppStrict(int32_t uid) const noexcept;
+    bool isAppCloudBackup(int32_t uid) const noexcept;
+    bool isAppMediaOrComms(int32_t uid) const noexcept;
+
+    // Context-aware app policy evaluator (Protected System UIDs, Offline Jail, Activity-Aware Sleep Shield)
+    BlockAction evaluateAppPolicy(
+        int32_t uid,
+        bool isTier0Push = false,
+        bool isDrainTransfer = false,
+        uint8_t* outReason = nullptr
+    ) const noexcept;
+
+    // Context-aware domain decision engine (Self-Heal -> User App -> Tier 0 -> First-Party -> Tier 1/2/3 -> DGA)
+    DomainDecision evaluateDomainDecision(
+        int32_t uid,
+        std::string_view domain,
+        bool isCnameTarget = false
+    ) noexcept;
+
+    // Legacy direct trie helper
     TrieMatch matchDomain(int32_t uid, std::string_view domain, bool& isAppOverride) const noexcept;
+
     ReverseDnsCache& reverseDns() noexcept { return reverseDns_; }
     void writeTun(const uint8_t* data, size_t len) noexcept;
-    void addAllowedBytes(uint64_t bytes) noexcept { bytesAllowed_.fetch_add(bytes, std::memory_order_relaxed); }
+    void addAllowedBytes(int32_t uid, uint64_t bytes, bool isUpload, bool isDrainTransfer) noexcept;
+    void pushAlert(const BreakageAlert& alert) noexcept { alertRing_.push(alert); }
 
     void recordEvent(
         uint64_t nowMs,
@@ -114,7 +161,9 @@ public:
         uint32_t bytes,
         const uint8_t dstIp[16],
         bool isIpv6,
-        const char* domain
+        const char* domain,
+        const DomainDecision* decision = nullptr,
+        uint8_t overrideReason = REASON_NONE
     ) noexcept;
 
 private:
@@ -135,8 +184,14 @@ private:
     std::atomic<uint8_t> networkType_{NET_WIFI};
     std::atomic<bool> isScreenOff_{false};
     std::atomic<bool> sleepShieldActive_{false};
+    std::atomic<bool> mediaActive_{false};
+    std::atomic<bool> callActive_{false};
+    std::atomic<int32_t> activeMediaUid_{-1};
+    std::atomic<int32_t> activeCallUid_{-1};
+    std::atomic<int32_t> pendingFgUid_{-1};
+    std::atomic<bool> hasPendingFgUid_{false};
     std::atomic<bool> blockQuic_{false};
-    std::atomic<bool> suppressIpv6Aaaa_{false}; // Default FALSE: true dual-stack 5G!
+    std::atomic<bool> suppressIpv6Aaaa_{false};
     std::atomic<bool> strictDnsGuard_{false};
     std::atomic<uint8_t> dnsBlockMode_{DNS_BLOCK_ZERO_IP};
     std::atomic<uint8_t> shieldMask_{SHIELD_ALL_MASK};
@@ -161,7 +216,16 @@ private:
     std::shared_ptr<RuleSnapshot> stagingSnapshot_;
     std::vector<AppDomainOverride> stagingAppDomains_;
 
+    // Read-only zero-copy mmap offline intelligence databases
+    std::mutex brainMutex_;
+    TieredRulesMap tieredRules_;
+    EntityGraphMap entityGraph_;
+    AsnIpMap asnMap_;
+
+    AnomalyEngine anomalyEngine_;
+    BreakageDetector breakageDetector_;
     EventRing<2048> eventRing_;
+    AlertRing<32> alertRing_;
     ReverseDnsCache reverseDns_;
     UidCache uidCache_;
     UdpProxy* udpProxy_ = nullptr;
@@ -176,6 +240,10 @@ private:
     std::atomic<uint64_t> ghostPings_{0};
     std::atomic<uint64_t> dnsBlocked_{0};
     std::atomic<uint64_t> sniBlocked_{0};
+    std::atomic<uint64_t> firstPartyAllowed_{0};
+    std::atomic<uint64_t> tier0Allowed_{0};
+    std::atomic<uint64_t> dgaFlagged_{0};
+    std::atomic<uint64_t> beaconsDetected_{0};
     std::atomic<uint64_t> activeTcpCount_{0};
     std::atomic<uint64_t> activeUdpCount_{0};
 };

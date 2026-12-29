@@ -1,9 +1,11 @@
 package com.netpulse.guard
 
+import com.netpulse.guard.data.AppInfoRepository
 import com.netpulse.guard.data.HostsParser
 import com.netpulse.guard.data.PrefsStore
 import com.netpulse.guard.engine.NativeEngine
 import com.netpulse.guard.model.AppRuleFlags
+import com.netpulse.guard.model.AppSmartProfile
 import com.netpulse.guard.monitor.UsageStatsHelper
 import com.netpulse.guard.service.NetPulseVpnService
 import org.junit.Assert.assertArrayEquals
@@ -39,26 +41,43 @@ class NetPulseUnitTest {
     }
 
     @Test
-    fun appRuleFlagsRoundTripWithObserveMode() {
+    fun appRuleFlagsAndSmartProfilesRoundTrip() {
         val original = AppRuleFlags(
             blockWifi = true,
             blockCellular = false,
             blockScreenOff = true,
             sleepExempt = true,
             bypassVpn = false,
-            observeMode = true
+            observeMode = true,
+            strictProfile = true,
+            offlineJail = false
         )
         val mask = original.toBitmask().toInt() and 0xFF
         val restored = AppRuleFlags.fromBitmask(mask)
         assertEquals(original, restored)
-        assertTrue(restored.hasAnyBlock)
-        assertTrue(restored.observeMode)
-        assertFalse(AppRuleFlags().hasAnyBlock)
+        assertEquals(AppSmartProfile.STRICT_PRIVACY, restored.smartProfile)
+
+        val trans = AppRuleFlags().withProfile(AppSmartProfile.TRANSPARENT)
+        assertTrue(trans.bypassVpn)
+        assertFalse(trans.offlineJail)
+        assertEquals(AppSmartProfile.TRANSPARENT, trans.smartProfile)
+
+        val jail = AppRuleFlags().withProfile(AppSmartProfile.OFFLINE_JAIL)
+        assertTrue(jail.offlineJail && jail.blockWifi && jail.blockCellular && jail.blockScreenOff)
+        assertEquals(AppSmartProfile.OFFLINE_JAIL, jail.smartProfile)
+    }
+
+    @Test
+    fun criticalBankingClassifierDetectsFinancialAndAuthApps() {
+        assertTrue(AppInfoRepository.isCriticalPackageHeuristic("com.snapwork.hdfc", "HDFC Bank"))
+        assertTrue(AppInfoRepository.isCriticalPackageHeuristic("in.org.npci.upiapp", "BHIM"))
+        assertTrue(AppInfoRepository.isCriticalPackageHeuristic("com.duosecurity.duomobile", "Duo Mobile"))
+        assertTrue(AppInfoRepository.isCriticalPackageHeuristic("com.digilocker.android", "DigiLocker"))
+        assertFalse(AppInfoRepository.isCriticalPackageHeuristic("com.random.puzzle.game", "Block Puzzle"))
     }
 
     @Test
     fun ipv4MappedIpv6NormalizesForUidLookup() {
-        // ::ffff:142.250.190.46
         val hi = 0L
         val lo = (0x0000FFFFL shl 32) or (142L shl 24) or (250L shl 16) or (190L shl 8) or 46L
         val bytes = NetPulseVpnService.normalizeSocketBytes(isIpv6 = true, hi = hi, lo = lo)
@@ -66,21 +85,24 @@ class NetPulseUnitTest {
     }
 
     @Test
-    fun behavioralGhostPingScoringDistinguishesOsPushFromTrackers() {
+    fun behavioralGhostPingScoringWithBeaconBoost() {
         assertTrue(UsageStatsHelper.isLikelyOsPushHost("mtalk.google.com"))
         assertFalse(UsageStatsHelper.isLikelyOsPushHost("graph.facebook.com"))
         val osPushScore = UsageStatsHelper.computeGhostScore(
-            attempts = 10, blockedCount = 0, topCategory = 0, lastFgAgoMin = 120, isOsPush = true
+            attempts = 10, blockedCount = 0, topCategory = 0, lastFgAgoMin = 120, isOsPush = true, beaconPeriodSec = 0
         )
-        val trackerScore = UsageStatsHelper.computeGhostScore(
-            attempts = 10, blockedCount = 10, topCategory = NativeEngine.CAT_SOCIAL, lastFgAgoMin = 120, isOsPush = false
+        val beaconScore = UsageStatsHelper.computeGhostScore(
+            attempts = 6, blockedCount = 0, topCategory = 0, lastFgAgoMin = 90, isOsPush = false, beaconPeriodSec = 60
         )
-        assertTrue("Expected tracker ($trackerScore) >> OS push ($osPushScore)", trackerScore >= 75 && osPushScore <= 30)
+        assertTrue("Expected beacon ($beaconScore) >> OS push ($osPushScore)", beaconScore >= 70 && osPushScore <= 30)
     }
 
     @Test
-    fun nativeEventRecordByteLayoutMatchesCppStruct() {
-        val buf = ByteBuffer.allocateDirect(NativeEngine.EVENT_RECORD_SIZE * 2)
+    fun nativeEventRecord208AndAlert160MatchCppStructs() {
+        assertEquals(208, NativeEngine.EVENT_RECORD_SIZE)
+        assertEquals(160, NativeEngine.ALERT_RECORD_SIZE)
+
+        val buf = ByteBuffer.allocateDirect(NativeEngine.EVENT_RECORD_SIZE)
             .order(ByteOrder.nativeOrder())
 
         buf.putLong(0, 1735300000123L)
@@ -89,26 +111,49 @@ class NetPulseUnitTest {
         buf.putShort(16, 51234.toShort())
         buf.putShort(18, 443.toShort())
         buf.put(20, 6.toByte())
-        buf.put(21, NativeEngine.ACTION_BLOCKED_STRICT_DNS.toByte())
+        buf.put(21, NativeEngine.ACTION_BLOCKED_TIER3_STRICT.toByte())
         buf.put(22, NativeEngine.CAT_SOCIAL.toByte())
         buf.put(23, 0x61.toByte()) // SCREEN_OFF | CNAME_BLOCK | OBSERVE
 
         buf.position(24)
         buf.put("142.250.190.46\u0000".toByteArray(Charsets.US_ASCII))
         buf.position(64)
-        buf.put("pixel.facebook.com\u0000".toByteArray(Charsets.US_ASCII))
+        buf.put("app.link\u0000".toByteArray(Charsets.US_ASCII))
+
+        buf.put(192, NativeEngine.REASON_TIER3_STRICT.toByte())
+        buf.put(193, 0x03.toByte()) // SUSPECT_DGA | STEALTH_BEACON
+        buf.put(194, 84.toByte())
+        buf.put(195, 3.toByte())
+        buf.putShort(196, 1.toShort())
+        buf.putShort(198, 2.toShort())
+        buf.putShort(200, 0.toShort())
+        buf.putShort(202, 60.toShort())
 
         val events = NativeEngine.decodeEventBuffer(buf, 1) { uid ->
             if (uid == 10245) Pair("com.demo.app", "Demo App") else Pair("unknown", "Unknown")
         }
         assertEquals(1, events.size)
         val e = events[0]
-        assertTrue(e.isBlocked)
-        assertTrue(e.isScreenOff)
-        assertTrue(e.isCnameBlock)
-        assertTrue(e.isObserve)
-        assertEquals("STRICT DNS", NativeEngine.actionLabel(e.action))
-        assertEquals("Social Tracker", NativeEngine.categoryLabel(e.category))
+        assertTrue(e.isBlocked && e.isScreenOff && e.isCnameBlock && e.isSuspectDga && e.isStealthBeacon)
+        assertEquals(84, e.dgaScore)
+        assertEquals(3, e.tier)
+        assertEquals(60, e.beaconPeriodSec)
+        assertEquals("STRICT TIER3", NativeEngine.actionLabel(e.action))
+        assertEquals("Strict Privacy (T3)", NativeEngine.reasonLabel(e.reasonCode))
+
+        val abuf = ByteBuffer.allocateDirect(NativeEngine.ALERT_RECORD_SIZE).order(ByteOrder.nativeOrder())
+        abuf.putLong(0, 1735300009999L)
+        abuf.putInt(8, 10245)
+        abuf.putInt(12, 5)
+        abuf.put(16, NativeEngine.ALERT_RETRY_STORM.toByte())
+        abuf.put(17, NativeEngine.REASON_TIER2_THIRD_PARTY.toByte())
+        abuf.position(20)
+        abuf.put("api.stuck.com\u0000".toByteArray(Charsets.US_ASCII))
+        val alerts = NativeEngine.decodeAlertBuffer(abuf, 1) { Pair("com.demo.app", "Demo App") }
+        assertEquals(1, alerts.size)
+        assertEquals("api.stuck.com", alerts[0].domain)
+        assertEquals(5L, alerts[0].metric)
+        assertEquals(NativeEngine.ALERT_RETRY_STORM, alerts[0].kind)
     }
 
     @Test

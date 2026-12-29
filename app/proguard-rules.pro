@@ -19,6 +19,10 @@
     public <init>();
 }
 
+-keep class com.netpulse.guard.service.RepairActionReceiver {
+    public <init>();
+}
+
 -keep class com.netpulse.guard.MainActivity {
     public <init>();
 }

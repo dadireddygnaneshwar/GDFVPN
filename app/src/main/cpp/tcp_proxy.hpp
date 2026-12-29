@@ -52,6 +52,9 @@ private:
         bool upstreamShutdownWr = false;
         bool wantEpollOut = false;
         bool wantEpollIn = false;
+        bool openedScreenOn = false;
+        bool isDrainTransfer = false;
+        bool isTier0Push = false;
         uint8_t sniSlot = 0xFF;
         uint8_t evtFlags = 0;
 
@@ -60,6 +63,7 @@ private:
         uint32_t cachedEpoch = 0;
         BlockAction cachedAction = ACTION_ALLOWED;
         uint64_t lastActiveMs = 0;
+        uint64_t totalBytesTransferred = 0;
         FlowKey key{};
 
         uint8_t clientIp[16]{};

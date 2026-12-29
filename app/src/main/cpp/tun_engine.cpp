@@ -52,6 +52,30 @@ EngineContext::~EngineContext() {
     stop();
 }
 
+bool EngineContext::mapRulesFd(int fd, int64_t off, int64_t len) noexcept {
+    std::lock_guard<std::mutex> lock(brainMutex_);
+    return tieredRules_.mapFd(fd, off, len);
+}
+
+bool EngineContext::mapEntitiesFd(int fd, int64_t off, int64_t len) noexcept {
+    std::lock_guard<std::mutex> lock(brainMutex_);
+    return entityGraph_.mapFd(fd, off, len);
+}
+
+bool EngineContext::mapAsnFd(int fd, int64_t off, int64_t len) noexcept {
+    std::lock_guard<std::mutex> lock(brainMutex_);
+    return asnMap_.mapFd(fd, off, len);
+}
+
+bool EngineContext::mapBrainPaths(const char* rulesPath, const char* entitiesPath, const char* asnPath) noexcept {
+    std::lock_guard<std::mutex> lock(brainMutex_);
+    bool ok = true;
+    if (rulesPath) ok = tieredRules_.mapPath(rulesPath) && ok;
+    if (entitiesPath) ok = entityGraph_.mapPath(entitiesPath) && ok;
+    if (asnPath) ok = asnMap_.mapPath(asnPath) && ok;
+    return ok;
+}
+
 bool EngineContext::start(int tunFd, EngineMode mode, int32_t selfUid, const PlatformCallbacks& cb) noexcept {
     if (running_.load(std::memory_order_acquire)) {
         stop();
@@ -100,6 +124,9 @@ bool EngineContext::start(int tunFd, EngineMode mode, int32_t selfUid, const Pla
     reverseDns_.clear();
     uidCache_.clear();
     eventRing_.clear();
+    alertRing_.clear();
+    anomalyEngine_.reset();
+    breakageDetector_.reset();
 
     packetsIn_.store(0, std::memory_order_relaxed);
     packetsOut_.store(0, std::memory_order_relaxed);
@@ -110,6 +137,10 @@ bool EngineContext::start(int tunFd, EngineMode mode, int32_t selfUid, const Pla
     ghostPings_.store(0, std::memory_order_relaxed);
     dnsBlocked_.store(0, std::memory_order_relaxed);
     sniBlocked_.store(0, std::memory_order_relaxed);
+    firstPartyAllowed_.store(0, std::memory_order_relaxed);
+    tier0Allowed_.store(0, std::memory_order_relaxed);
+    dgaFlagged_.store(0, std::memory_order_relaxed);
+    beaconsDetected_.store(0, std::memory_order_relaxed);
 
     if (!activeSnapshot_) {
         std::lock_guard<std::mutex> lock(pendingMutex_);
@@ -182,7 +213,8 @@ void EngineContext::stop() noexcept {
 void EngineContext::wakeWorker() noexcept {
     if (wakeFd_ >= 0) {
         uint64_t val = 1;
-        (void)::write(wakeFd_, &val, sizeof(val));
+        const ssize_t rc = ::write(wakeFd_, &val, sizeof(val));
+        (void)rc;
     }
 }
 
@@ -218,9 +250,27 @@ void EngineContext::setNetworkState(
 }
 
 void EngineContext::setScreenState(bool isScreenOff, bool sleepShieldActive) noexcept {
-    isScreenOff_.store(isScreenOff, std::memory_order_relaxed);
+    const bool prevOff = isScreenOff_.exchange(isScreenOff, std::memory_order_relaxed);
     sleepShieldActive_.store(sleepShieldActive, std::memory_order_relaxed);
+    if (prevOff && !isScreenOff) {
+        anomalyEngine_.resetScreenOffUploads();
+    }
     policyEpoch_.fetch_add(1, std::memory_order_relaxed);
+    wakeWorker();
+}
+
+void EngineContext::setActivityState(bool mediaActive, int32_t mediaUid, bool callActive, int32_t callUid) noexcept {
+    mediaActive_.store(mediaActive, std::memory_order_relaxed);
+    activeMediaUid_.store(mediaUid, std::memory_order_relaxed);
+    callActive_.store(callActive, std::memory_order_relaxed);
+    activeCallUid_.store(callUid, std::memory_order_relaxed);
+    policyEpoch_.fetch_add(1, std::memory_order_relaxed);
+    wakeWorker();
+}
+
+void EngineContext::setForegroundUid(int32_t uid) noexcept {
+    pendingFgUid_.store(uid, std::memory_order_relaxed);
+    hasPendingFgUid_.store(true, std::memory_order_release);
     wakeWorker();
 }
 
@@ -316,10 +366,10 @@ bool EngineContext::addStagingDomain(std::string_view domain, uint8_t categoryBi
     return stagingSnapshot_->globalTrie.insertRawLine(domain, categoryBit);
 }
 
-bool EngineContext::addStagingAppDomain(int32_t uid, std::string_view domain, bool isAllow) noexcept {
+bool EngineContext::addStagingAppDomain(int32_t uid, std::string_view domain, bool isAllow, bool isSelfHealed) noexcept {
     if (uid < 0 || domain.empty()) return false;
     std::lock_guard<std::mutex> lock(stagingMutex_);
-    stagingAppDomains_.push_back(AppDomainOverride{uid, std::string(domain), isAllow});
+    stagingAppDomains_.push_back(AppDomainOverride{uid, std::string(domain), isAllow, isSelfHealed});
     return true;
 }
 
@@ -337,6 +387,13 @@ void EngineContext::setStagingAppRules(const int32_t* uids, const uint8_t* flags
     });
 }
 
+void EngineContext::addStagingAppMeta(int32_t uid, uint16_t entityId, uint8_t pkgFlags, std::string_view pkgName) noexcept {
+    if (uid < 0) return;
+    std::lock_guard<std::mutex> lock(stagingMutex_);
+    if (!stagingSnapshot_) stagingSnapshot_ = std::make_shared<RuleSnapshot>();
+    stagingSnapshot_->appMetaSorted.push_back(AppMetaEntry{uid, entityId, pkgFlags, std::string(pkgName)});
+}
+
 size_t EngineContext::commitStagingRules() noexcept {
     std::shared_ptr<RuleSnapshot> snap;
     std::vector<AppDomainOverride> appDoms;
@@ -348,13 +405,25 @@ size_t EngineContext::commitStagingRules() noexcept {
     }
 
     for (const auto& ov : appDoms) {
-        snap->perAppTries[ov.uid].insertRawLine(ov.domain, ov.isAllow ? CAT_USER_ALLOW : CAT_USER_BLOCK);
+        if (ov.isSelfHealed && ov.isAllow) {
+            snap->perAppSelfHealTries[ov.uid].insertRawLine(ov.domain, CAT_USER_ALLOW);
+        } else {
+            snap->perAppTries[ov.uid].insertRawLine(ov.domain, ov.isAllow ? CAT_USER_ALLOW : CAT_USER_BLOCK);
+        }
     }
     for (auto& kv : snap->perAppTries) {
         kv.second.finalize();
     }
+    for (auto& kv : snap->perAppSelfHealTries) {
+        kv.second.finalize();
+    }
+    std::sort(snap->appMetaSorted.begin(), snap->appMetaSorted.end(), [](const AppMetaEntry& a, const AppMetaEntry& b) {
+        return a.uid < b.uid;
+    });
     snap->globalTrie.finalize();
-    const size_t totalDomains = snap->globalTrie.domainCount();
+    const size_t totalDomains = tieredRules_.isLoaded()
+        ? (tieredRules_.totalDomains() + snap->globalTrie.domainCount())
+        : snap->globalTrie.domainCount();
 
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
@@ -412,6 +481,9 @@ void EngineContext::applyPendingUpdatesOnWorker() noexcept {
         liveAppFlagsSorted_ = std::move(newFlags);
         policyEpoch_.fetch_add(1, std::memory_order_relaxed);
     }
+    if (hasPendingFgUid_.exchange(false, std::memory_order_acquire)) {
+        breakageDetector_.setForegroundUid(pendingFgUid_.load(std::memory_order_relaxed), nowMonotonicMs());
+    }
 }
 
 bool EngineContext::protectSocket(int fd) const noexcept {
@@ -452,7 +524,6 @@ int32_t EngineContext::resolveUid(const ParsedPacket& parsed, uint64_t nowMs) no
         return uid;
     }
 
-    // Fallback for ultra-short UDP/QUIC bursts where the socket closed before binder IPC returned
     int32_t portUid = -1;
     if (uidCache_.lookupPortHint(parsed.srcPort, parsed.protocol, nowMs, portUid)) {
         return portUid;
@@ -476,6 +547,11 @@ uint8_t EngineContext::getAppFlags(int32_t uid) const noexcept {
     return RULE_NONE;
 }
 
+const AppMetaEntry* EngineContext::getAppMeta(int32_t uid) const noexcept {
+    if (!activeSnapshot_) return nullptr;
+    return activeSnapshot_->getAppMeta(uid);
+}
+
 bool EngineContext::isAppObserveMode(int32_t uid) const noexcept {
     return (getAppFlags(uid) & RULE_OBSERVE_MODE) != 0;
 }
@@ -484,27 +560,254 @@ bool EngineContext::isAppBypassed(int32_t uid) const noexcept {
     return (getAppFlags(uid) & RULE_BYPASS_APP) != 0;
 }
 
-BlockAction EngineContext::evaluateAppPolicy(int32_t uid) const noexcept {
-    if (uid < 0 || uid == selfUid_) return ACTION_ALLOWED;
+bool EngineContext::isAppStrict(int32_t uid) const noexcept {
+    return (getAppFlags(uid) & RULE_STRICT_PROFILE) != 0;
+}
+
+bool EngineContext::isAppCloudBackup(int32_t uid) const noexcept {
+    const AppMetaEntry* m = getAppMeta(uid);
+    return m != nullptr && (m->pkgFlags & PKG_FLAG_CLOUD_BACKUP) != 0;
+}
+
+bool EngineContext::isAppMediaOrComms(int32_t uid) const noexcept {
+    const AppMetaEntry* m = getAppMeta(uid);
+    return m != nullptr && (m->pkgFlags & PKG_FLAG_MEDIA_COMMS) != 0;
+}
+
+BlockAction EngineContext::evaluateAppPolicy(
+    int32_t uid,
+    bool isTier0Push,
+    bool isDrainTransfer,
+    uint8_t* outReason
+) const noexcept {
+    if (outReason) *outReason = REASON_ALLOWED_NORMAL;
+    // Protected System UIDs: never apply blanket blackouts to root/system/radio/netd/network_stack
+    if (uid < 0 || uid == selfUid_ || isProtectedSystemUid(uid)) return ACTION_ALLOWED;
+
     const uint8_t flags = getAppFlags(uid);
     if ((flags & RULE_BYPASS_APP) != 0) return ACTION_ALLOWED;
 
     const NetworkType net = networkType();
+
+    // Offline Jail overrides even Tier 0 push and drain transfers
+    if ((flags & RULE_OFFLINE_JAIL) != 0) {
+        if (outReason) *outReason = REASON_APP_POLICY;
+        return (net == NET_CELLULAR) ? ACTION_BLOCKED_APP_CELL : ACTION_BLOCKED_APP_WIFI;
+    }
+
     if (net == NET_CELLULAR && (flags & RULE_BLOCK_CELLULAR) != 0) {
+        if (outReason) *outReason = REASON_APP_POLICY;
         return ACTION_BLOCKED_APP_CELL;
     }
     if (net == NET_WIFI && (flags & RULE_BLOCK_WIFI) != 0) {
+        if (outReason) *outReason = REASON_APP_POLICY;
         return ACTION_BLOCKED_APP_WIFI;
     }
+
     if (isScreenOff()) {
+        // Activity-Aware Smart Sleep Shield guards
+        if (isTier0Push) {
+            if (outReason) *outReason = REASON_TIER0_CRITICAL_ALLOW;
+            return ACTION_ALLOWED;
+        }
+        if (isDrainTransfer) {
+            if (outReason) *outReason = REASON_DRAIN_SURVIVED;
+            return ACTION_ALLOWED;
+        }
+        if (callActive() && (uid == activeCallUid() || isAppMediaOrComms(uid))) {
+            if (outReason) *outReason = REASON_SLEEP_CALL_SAFE;
+            return ACTION_ALLOWED;
+        }
+        if (mediaActive() && (uid == activeMediaUid() || isAppMediaOrComms(uid))) {
+            if (outReason) *outReason = REASON_SLEEP_MEDIA_SAFE;
+            return ACTION_ALLOWED;
+        }
         if ((flags & RULE_BLOCK_SCREEN_OFF) != 0) {
+            if (outReason) *outReason = REASON_APP_POLICY;
             return ACTION_BLOCKED_APP_SCREEN_OFF;
         }
         if (sleepShieldActive() && uid >= 10000 && (flags & RULE_SLEEP_EXEMPT) == 0) {
+            if (outReason) *outReason = REASON_APP_POLICY;
             return ACTION_BLOCKED_SLEEP_SHIELD;
         }
     }
     return ACTION_ALLOWED;
+}
+
+DomainDecision EngineContext::evaluateDomainDecision(
+    int32_t uid,
+    std::string_view domain,
+    bool isCnameTarget
+) noexcept {
+    DomainDecision d{};
+    if (domain.empty()) return d;
+
+    const uint8_t appFlags = getAppFlags(uid);
+    const bool strictProfile = (appFlags & RULE_STRICT_PROFILE) != 0;
+    const uint8_t activeMask = shieldMask();
+
+    const AppMetaEntry* meta = getAppMeta(uid);
+    const uint16_t callerEntity = meta ? meta->entityId : 0;
+    const std::string_view callerPkg = meta ? std::string_view(meta->packageName) : std::string_view{};
+    d.callerEntityId = callerEntity;
+
+    // 1. Self-healed scoped per-app allow rule (highest user repair precedence)
+    if (activeSnapshot_ && uid >= 0 && !activeSnapshot_->perAppSelfHealTries.empty()) {
+        auto it = activeSnapshot_->perAppSelfHealTries.find(uid);
+        if (it != activeSnapshot_->perAppSelfHealTries.end()) {
+            const TrieMatch hm = it->second.match(domain, 0);
+            if (hm.isExplicitAllow) {
+                d.isBlocked = false;
+                d.isAppOverride = true;
+                d.isSelfHealed = true;
+                d.reasonCode = REASON_SELF_HEALED;
+                d.anomalyFlags |= ANOM_SELF_HEALED;
+                return d;
+            }
+        }
+    }
+
+    // 2. Manual per-app domain override
+    if (activeSnapshot_ && uid >= 0 && !activeSnapshot_->perAppTries.empty()) {
+        auto it = activeSnapshot_->perAppTries.find(uid);
+        if (it != activeSnapshot_->perAppTries.end()) {
+            const TrieMatch am = it->second.match(domain, 0);
+            if (am.isExplicitAllow) {
+                d.isBlocked = false;
+                d.isAppOverride = true;
+                d.reasonCode = REASON_USER_ALLOW;
+                return d;
+            }
+            if (am.isExplicitBlock) {
+                d.isBlocked = true;
+                d.isAppOverride = true;
+                d.effectiveCategory = CAT_USER_BLOCK;
+                d.reasonCode = REASON_USER_BLOCK;
+                return d;
+            }
+        }
+    }
+
+    // 3. Dynamic Global Allowlist (explicit user override)
+    TrieMatch dynMatch{};
+    if (activeSnapshot_) {
+        dynMatch = activeSnapshot_->globalTrie.match(domain, activeMask);
+        if (dynMatch.isExplicitAllow) {
+            d.isBlocked = false;
+            d.reasonCode = REASON_USER_ALLOW;
+            return d;
+        }
+    }
+
+    // 4. Entity ownership lookup (mmap entity_graph.bin + heuristic reversed package)
+    uint16_t domEntity = 0;
+    bool firstParty = false;
+    if (entityGraph_.isLoaded()) {
+        firstParty = entityGraph_.isFirstParty(callerEntity, callerPkg, domain, domEntity);
+        d.domainEntityId = domEntity;
+        d.isFirstParty = firstParty;
+        if (firstParty) d.anomalyFlags |= ANOM_FIRST_PARTY;
+        else if (domEntity != 0) d.anomalyFlags |= ANOM_THIRD_PARTY;
+    }
+
+    // 5. Tiered Confidence Rules (mmap rules_tiered.bin — NPR2)
+    if (tieredRules_.isLoaded()) {
+        const TieredMatch tm = tieredRules_.match(domain);
+        d.isCdnSkip = tm.isCdnSkip();
+        d.isOsPush = tm.isOsPush();
+        if (d.isOsPush) d.anomalyFlags |= ANOM_OS_PUSH;
+        d.tier = tm.highestTier();
+        d.effectiveCategory = tm.catMask;
+
+        // Tier 0 Critical Allow beats ALL blocklists (incl. accidental global hosts entries!)
+        if (tm.isTier0Allow()) {
+            d.isBlocked = false;
+            d.tier = 0;
+            d.reasonCode = REASON_TIER0_CRITICAL_ALLOW;
+            tier0Allowed_.fetch_add(1, std::memory_order_relaxed);
+            return d;
+        }
+
+        // CDN-safe CNAME rule: never block solely because a CNAME points to a shared cloud CDN
+        if (isCnameTarget && tm.isCdnSkip() && !tm.isTier1Block() && !tm.isTier2Tracker()) {
+            d.isBlocked = false;
+            d.reasonCode = REASON_ALLOWED_NORMAL;
+            return d;
+        }
+
+        // Tier 1: Pure ad / malware / verified zero-breakage telemetry leaves
+        if (tm.isTier1Block()) {
+            const bool catEnabled = (tm.catMask == 0) || ((tm.catMask & activeMask) != 0) || ((tm.catMask & CAT_MALWARE) != 0);
+            if (catEnabled) {
+                d.isBlocked = true;
+                d.tier = 1;
+                d.reasonCode = isCnameTarget ? REASON_CNAME_CLOAK : REASON_TIER1_PURE_AD;
+                return d;
+            }
+        }
+
+        // Tier 2: Analytics / attribution / social / OEM trackers
+        if (tm.isTier2Tracker()) {
+            if (firstParty) {
+                // First-Party Safe: never break owner app's login/feed/media/API!
+                d.isBlocked = false;
+                d.tier = 2;
+                d.reasonCode = REASON_FIRST_PARTY_SAFE;
+                firstPartyAllowed_.fetch_add(1, std::memory_order_relaxed);
+                return d;
+            }
+            const bool catEnabled = (tm.catMask == 0) || ((tm.catMask & activeMask) != 0);
+            if (catEnabled) {
+                d.isBlocked = true;
+                d.tier = 2;
+                d.reasonCode = isCnameTarget ? REASON_CNAME_CLOAK : REASON_TIER2_THIRD_PARTY;
+                return d;
+            }
+        }
+
+        // Tier 3: Aggressive / deep-link / referral wrappers (OFF by default; active only in Strict Privacy)
+        if (tm.isTier3Aggressive()) {
+            if (firstParty) {
+                d.isBlocked = false;
+                d.tier = 3;
+                d.reasonCode = REASON_FIRST_PARTY_SAFE;
+                firstPartyAllowed_.fetch_add(1, std::memory_order_relaxed);
+                return d;
+            }
+            if (strictProfile) {
+                d.isBlocked = true;
+                d.tier = 3;
+                d.reasonCode = isCnameTarget ? REASON_CNAME_CLOAK : REASON_TIER3_STRICT;
+                return d;
+            }
+        }
+    }
+
+    // 6. Dynamic user global blocklist & imported hosts lists
+    if (dynMatch.isBlocked) {
+        d.isBlocked = true;
+        d.effectiveCategory = dynMatch.effectiveCategory;
+        d.reasonCode = isCnameTarget ? REASON_CNAME_CLOAK : REASON_USER_BLOCK;
+        return d;
+    }
+
+    // 7. Unlisted domain: zero-alloc DGA & entropy scorer
+    if (!isCnameTarget && d.tier == 0xFFu) {
+        const uint8_t score = AnomalyEngine::scoreDga(domain);
+        d.dgaScore = score;
+        if (score >= 72) {
+            d.anomalyFlags |= ANOM_SUSPECT_DGA;
+            dgaFlagged_.fetch_add(1, std::memory_order_relaxed);
+            if (strictProfile) {
+                d.isBlocked = true;
+                d.reasonCode = REASON_SUSPECT_DGA;
+                return d;
+            }
+        }
+    }
+
+    d.reasonCode = REASON_ALLOWED_NORMAL;
+    return d;
 }
 
 TrieMatch EngineContext::matchDomain(int32_t uid, std::string_view domain, bool& isAppOverride) const noexcept {
@@ -523,8 +826,35 @@ void EngineContext::writeTun(const uint8_t* data, size_t len) noexcept {
     }
 }
 
+void EngineContext::addAllowedBytes(int32_t uid, uint64_t bytes, bool isUpload, bool isDrainTransfer) noexcept {
+    bytesAllowed_.fetch_add(bytes, std::memory_order_relaxed);
+    breakageDetector_.onAllowedBytes(uid, bytes);
+
+    // Silent background exfiltration detector: track screen-off tx vs rx on non-drain flows
+    if (isScreenOff() && !isDrainTransfer && uid >= 10000) {
+        uint32_t txKb = 0;
+        const bool isCloud = isAppCloudBackup(uid);
+        if (anomalyEngine_.recordScreenOffTraffic(
+                uid,
+                isUpload ? static_cast<uint32_t>(bytes) : 0u,
+                isUpload ? 0u : static_cast<uint32_t>(bytes),
+                isCloud,
+                txKb
+            )) {
+            BreakageAlert alert{};
+            alert.timestampMs = nowEpochMs();
+            alert.uid = uid;
+            alert.metric = txKb;
+            alert.kind = ALERT_HIGH_UPLOAD_ANOMALY;
+            alert.reasonCode = REASON_HIGH_UPLOAD;
+            copyCStr(alert.domain, sizeof(alert.domain), "background upload", 17);
+            alertRing_.push(alert);
+        }
+    }
+}
+
 void EngineContext::recordEvent(
-    uint64_t /*nowMs*/,
+    uint64_t nowMs,
     int32_t uid,
     uint16_t srcPort,
     uint16_t dstPort,
@@ -535,14 +865,17 @@ void EngineContext::recordEvent(
     uint32_t bytes,
     const uint8_t dstIp[16],
     bool isIpv6,
-    const char* domain
+    const char* domain,
+    const DomainDecision* decision,
+    uint8_t overrideReason
 ) noexcept {
     if (action == ACTION_ALLOWED) {
         allowedFlows_.fetch_add(1, std::memory_order_relaxed);
     } else {
         blockedFlows_.fetch_add(1, std::memory_order_relaxed);
         bytesBlocked_.fetch_add(bytes, std::memory_order_relaxed);
-        if (action == ACTION_BLOCKED_DNS_DOMAIN || action == ACTION_BLOCKED_STRICT_DNS) {
+        if (action == ACTION_BLOCKED_DNS_DOMAIN || action == ACTION_BLOCKED_STRICT_DNS ||
+            action == ACTION_BLOCKED_DGA || action == ACTION_BLOCKED_TIER3_STRICT) {
             dnsBlocked_.fetch_add(1, std::memory_order_relaxed);
         } else if (action == ACTION_BLOCKED_SNI_DOMAIN) {
             sniBlocked_.fetch_add(1, std::memory_order_relaxed);
@@ -552,8 +885,9 @@ void EngineContext::recordEvent(
         ghostPings_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    const uint64_t epochMs = nowEpochMs();
     EventRecord rec{};
-    rec.timestampMs = nowEpochMs();
+    rec.timestampMs = epochMs;
     rec.uid = uid;
     rec.bytes = bytes;
     rec.srcPort = srcPort;
@@ -563,9 +897,58 @@ void EngineContext::recordEvent(
     rec.category = category;
     rec.flags = flags;
     formatIpAddress(dstIp, isIpv6, rec.dstIp);
-    if (domain != nullptr && domain[0] != '\0') {
+    const bool hasDom = (domain != nullptr && domain[0] != '\0');
+    if (hasDom) {
         copyCStr(rec.domain, sizeof(rec.domain), domain, std::strlen(domain));
     }
+
+    if (decision != nullptr) {
+        rec.reasonCode = (overrideReason != REASON_NONE) ? overrideReason : decision->reasonCode;
+        rec.anomalyFlags = decision->anomalyFlags;
+        rec.dgaScore = decision->dgaScore;
+        rec.tier = decision->tier;
+        rec.callerEntityId = decision->callerEntityId;
+        rec.domainEntityId = decision->domainEntityId;
+    } else {
+        rec.reasonCode = overrideReason;
+        rec.tier = 0xFFu;
+    }
+
+    // ASN lookup (zero-alloc O(log n) binary search on mmap asn_ip.bin)
+    if (asnMap_.isLoaded()) {
+        const AsnInfo asn = asnMap_.lookup(dstIp, isIpv6);
+        rec.asnOrgIdx = asn.orgIdx;
+    }
+
+    // Metronomic Beacon Detection on non-TIER_0/non-OS-push screen-off traffic
+    if ((flags & EVT_FLAG_SCREEN_OFF) != 0 && rec.tier != 0 && (rec.anomalyFlags & ANOM_OS_PUSH) == 0 && uid >= 10000) {
+        const std::string_view hostKey = hasDom ? std::string_view(rec.domain) : std::string_view(rec.dstIp);
+        uint16_t periodSec = 0;
+        if (anomalyEngine_.recordScreenOffPing(uid, hostKey, nowMs, periodSec)) {
+            rec.anomalyFlags |= ANOM_STEALTH_BEACON;
+            rec.beaconPeriodSec = periodSec;
+            beaconsDetected_.fetch_add(1, std::memory_order_relaxed);
+            BreakageAlert ba{};
+            ba.timestampMs = epochMs;
+            ba.uid = uid;
+            ba.metric = periodSec;
+            ba.kind = ALERT_STEALTH_BEACON;
+            ba.reasonCode = REASON_STEALTH_BEACON;
+            copyCStr(ba.domain, sizeof(ba.domain), hostKey.data(), hostKey.size());
+            alertRing_.push(ba);
+        }
+    }
+
+    // Foreground Breakage / Retry-Storm Detection (only when screen is ON and domain blocked)
+    if (!isScreenOff() && action != ACTION_ALLOWED && hasDom &&
+        (action == ACTION_BLOCKED_DNS_DOMAIN || action == ACTION_BLOCKED_SNI_DOMAIN ||
+         action == ACTION_BLOCKED_TIER3_STRICT || action == ACTION_BLOCKED_DGA)) {
+        BreakageAlert alert{};
+        if (breakageDetector_.onBlockedDomain(uid, rec.domain, rec.reasonCode, nowMs, epochMs, alert)) {
+            alertRing_.push(alert);
+        }
+    }
+
     eventRing_.push(rec);
 }
 
@@ -583,6 +966,10 @@ EngineStats EngineContext::getStats() const noexcept {
     s.droppedEvents = eventRing_.droppedCount();
     s.activeTcp = activeTcpCount_.load(std::memory_order_relaxed);
     s.activeUdp = activeUdpCount_.load(std::memory_order_relaxed);
+    s.firstPartyAllowed = firstPartyAllowed_.load(std::memory_order_relaxed);
+    s.tier0Allowed = tier0Allowed_.load(std::memory_order_relaxed);
+    s.dgaFlagged = dgaFlagged_.load(std::memory_order_relaxed);
+    s.beaconsDetected = beaconsDetected_.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -596,9 +983,10 @@ void EngineContext::workerLoop() noexcept {
     epoll_event events[kMaxEvents];
     uint8_t tunBuf[65536];
     uint64_t lastGcMs = nowMonotonicMs();
+    uint64_t lastStallCheckMs = lastGcMs;
 
     while (!stopRequested_.load(std::memory_order_acquire)) {
-        const int nfds = epoll_wait(epollFd_, events, kMaxEvents, 2000);
+        const int nfds = epoll_wait(epollFd_, events, kMaxEvents, 1500);
         const uint64_t nowMs = nowMonotonicMs();
 
         if (nfds < 0) {
@@ -638,7 +1026,7 @@ void EngineContext::workerLoop() noexcept {
                             if (rstLen > 0) writeTun(rejectBuf, rstLen);
                         } else if (parsed.protocol == PROTO_UDP) {
                             const size_t icmpLen = buildIcmpUnreachable(tunBuf, static_cast<size_t>(n), parsed, true, rejectBuf, sizeof(rejectBuf));
-                            if (icmpLen > 0) writeTun(rejectBuf, icmpLen);
+                            if (icmpLen > 0) writeTun(icmpLen > 0 ? rejectBuf : nullptr, icmpLen);
                         }
                         continue;
                     }
@@ -657,6 +1045,13 @@ void EngineContext::workerLoop() noexcept {
             }
         }
 
+        if (nowMs - lastStallCheckMs >= 1000) {
+            BreakageAlert stallAlert{};
+            if (!isScreenOff() && breakageDetector_.checkStall(nowMs, nowEpochMs(), stallAlert)) {
+                alertRing_.push(stallAlert);
+            }
+            lastStallCheckMs = nowMs;
+        }
         if (nowMs - lastGcMs >= 5000) {
             udpProxy_->garbageCollect(nowMs);
             tcpProxy_->garbageCollect(nowMs);

@@ -13,8 +13,8 @@ android {
         applicationId = "com.netpulse.guard"
         minSdk = 29
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "2.0.0"
 
         externalNativeBuild {
             cmake {
@@ -27,6 +27,10 @@ android {
                 )
             }
         }
+    }
+
+    androidResources {
+        noCompress += listOf("bin")
     }
 
     buildTypes {
@@ -115,4 +119,32 @@ dependencies {
     implementation("androidx.compose.material3:material3")
 
     testImplementation("junit:junit:4.13.2")
+}
+
+// Deterministic offline brain compiler: builds pointer-free mmap .bin tables
+// (rules_tiered.bin, entity_graph.bin, asn_ip.bin) from tools/brain_data + default_blocklist.gz.
+tasks.register<Exec>("generateOfflineBrain") {
+    group = "netpulse"
+    description = "Compile curated offline datasets into flat mmap binary assets"
+    val generator = rootProject.file("tools/BrainGenerator.java")
+    val dataDir = rootProject.file("tools/brain_data")
+    val blocklistGz = file("src/main/assets/default_blocklist.gz")
+    val outDir = file("src/main/assets")
+
+    inputs.file(generator)
+    inputs.dir(dataDir)
+    inputs.file(blocklistGz)
+    outputs.files(
+        File(outDir, "rules_tiered.bin"),
+        File(outDir, "entity_graph.bin"),
+        File(outDir, "asn_ip.bin")
+    )
+
+    commandLine(
+        "java",
+        generator.absolutePath,
+        dataDir.absolutePath,
+        blocklistGz.absolutePath,
+        outDir.absolutePath
+    )
 }

@@ -66,6 +66,10 @@ fun EngineSettingsScreen(
     settings: FirewallSettings,
     network: NetworkSnapshot,
     stats: EngineStatsSnapshot,
+    installedApps: List<com.netpulse.guard.model.AppInfo>,
+    appRules: Map<Int, com.netpulse.guard.model.AppRuleFlags>,
+    appDomainRules: List<com.netpulse.guard.model.AppDomainRule>,
+    onStartWatchSession: (Int) -> Unit,
     onUpdateSettings: ((FirewallSettings) -> FirewallSettings) -> Unit,
     onExportRulesJson: () -> Unit,
     onExportLogsCsv: () -> Unit
@@ -294,6 +298,16 @@ fun EngineSettingsScreen(
                     color = BlockedCrimson
                 )
                 DiagRow(
+                    label = "1st-Party / Tier 0 Safe",
+                    value = "${stats.firstPartyAllowed} 1st-P · ${stats.tier0Allowed} T0",
+                    color = ShieldEmerald
+                )
+                DiagRow(
+                    label = "DGA / Stealth Beacons",
+                    value = "${stats.dgaFlagged} DGA · ${stats.beaconsDetected} Beacons",
+                    color = WarningAmber
+                )
+                DiagRow(
                     label = "Throughput (Session)",
                     value = "↑↓ ${formatBytes(stats.bytesAllowed)} · ✕ ${formatBytes(stats.bytesBlocked)}",
                     color = TextPrimary
@@ -327,6 +341,90 @@ fun EngineSettingsScreen(
                     ) {
                         Text("Usage", fontSize = 10.5.sp, color = ShieldEmerald)
                     }
+                }
+            }
+        }
+
+        // Test & Diagnose App (60s Watch & Auto-Fix Session)
+        item {
+            SettingsSectionCard("TEST & DIAGNOSE APP") {
+                var watchSec by remember { mutableStateOf(0) }
+                var selectedPkg by remember { mutableStateOf(installedApps.firstOrNull { !it.isSystem }) }
+                var showPicker by remember { mutableStateOf(false) }
+
+                androidx.compose.runtime.LaunchedEffect(watchSec) {
+                    if (watchSec > 0) {
+                        kotlinx.coroutines.delay(1000L)
+                        watchSec--
+                    }
+                }
+
+                val target = selectedPkg
+                Text(
+                    text = if (target != null) "${target.label} (${target.packageName})" else "No app selected",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary
+                )
+                if (target != null) {
+                    val rule = appRules[target.uid] ?: com.netpulse.guard.model.AppRuleFlags()
+                    val ovCnt = appDomainRules.count { it.uid == target.uid }
+                    Spacer(Modifier.height(4.dp))
+                    DiagRow("Detected Entity", target.entityName.ifEmpty { "Unlisted (Heuristic)" }, RadarCyan)
+                    DiagRow("Smart Profile", rule.smartProfile.label, ShieldEmerald)
+                    DiagRow("Critical / Cloud / Media", "${if (target.isCriticalAutoProtected) "Bank/Crit" else "-"} / ${if (target.isCloudBackup) "Cloud" else "-"} / ${if (target.isMediaOrComms) "Media" else "-"}", TextSecondary)
+                    DiagRow("Active Scoped Overrides", "$ovCnt rules", WarningAmber)
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { showPicker = true }, modifier = Modifier.weight(1f)) {
+                        Text("Pick App", fontSize = 11.5.sp, color = RadarCyan)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            if (target != null) {
+                                watchSec = 60
+                                onStartWatchSession(target.uid)
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            if (watchSec > 0) "Watching ${watchSec}s..." else "60s Watch & Fix",
+                            fontSize = 11.5.sp,
+                            color = if (watchSec > 0) ShieldEmerald else WarningAmber
+                        )
+                    }
+                }
+                if (showPicker) {
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = { showPicker = false },
+                        containerColor = PanelSlate,
+                        title = { Text("Select App to Diagnose", fontSize = 15.sp, color = TextPrimary) },
+                        text = {
+                            androidx.compose.foundation.lazy.LazyColumn(modifier = Modifier.height(260.dp)) {
+                                items(installedApps.filter { !it.isSystem }.size) { idx ->
+                                    val appItem = installedApps.filter { !it.isSystem }[idx]
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                selectedPkg = appItem
+                                                showPicker = false
+                                            }
+                                            .padding(vertical = 8.dp)
+                                    ) {
+                                        Text(appItem.label, fontSize = 13.sp, color = TextPrimary)
+                                        Text(appItem.packageName, fontSize = 10.sp, color = TextMuted)
+                                    }
+                                    HorizontalDivider(color = PanelStroke)
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            OutlinedButton(onClick = { showPicker = false }) { Text("Close", color = TextSecondary) }
+                        }
+                    )
                 }
             }
         }
@@ -374,7 +472,7 @@ fun EngineSettingsScreen(
             ) {
                 Text("ABOUT", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = TextMuted)
                 Text(
-                    "NetPulse Guard v1.1.0",
+                    "NetPulse Guard v2.0.0",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = TextPrimary
@@ -386,7 +484,7 @@ fun EngineSettingsScreen(
                     color = ShieldEmerald
                 )
                 Text(
-                    "Local-only Android VpnService firewall · GNU GPLv3 · Zero servers · Zero telemetry",
+                    "Context-aware mmap VpnService firewall · GNU GPLv3 · Zero servers · Zero telemetry",
                     fontSize = 10.5.sp,
                     color = TextSecondary
                 )

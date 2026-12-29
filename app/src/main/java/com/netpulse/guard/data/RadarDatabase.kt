@@ -40,7 +40,16 @@ class RadarDatabase(context: Context) :
                 action INTEGER NOT NULL,
                 category INTEGER NOT NULL,
                 flags INTEGER NOT NULL,
-                bytes INTEGER NOT NULL
+                bytes INTEGER NOT NULL,
+                reason_code INTEGER NOT NULL DEFAULT 0,
+                anomaly_flags INTEGER NOT NULL DEFAULT 0,
+                dga_score INTEGER NOT NULL DEFAULT 0,
+                tier INTEGER NOT NULL DEFAULT 255,
+                caller_entity_id INTEGER NOT NULL DEFAULT 0,
+                domain_entity_id INTEGER NOT NULL DEFAULT 0,
+                asn_org_idx INTEGER NOT NULL DEFAULT 0,
+                asn_label TEXT NOT NULL DEFAULT '',
+                beacon_period_sec INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
@@ -62,8 +71,9 @@ class RadarDatabase(context: Context) :
             val stmt = db.compileStatement(
                 """
                 INSERT INTO radar_events
-                (ts_ms, uid, pkg_name, app_name, domain, dst_ip, src_port, dst_port, protocol, action, category, flags, bytes)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (ts_ms, uid, pkg_name, app_name, domain, dst_ip, src_port, dst_port, protocol, action, category, flags, bytes,
+                 reason_code, anomaly_flags, dga_score, tier, caller_entity_id, domain_entity_id, asn_org_idx, asn_label, beacon_period_sec)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """.trimIndent()
             )
             for (e in events) {
@@ -81,6 +91,15 @@ class RadarDatabase(context: Context) :
                 stmt.bindLong(11, e.category.toLong())
                 stmt.bindLong(12, e.flags.toLong())
                 stmt.bindLong(13, e.bytes)
+                stmt.bindLong(14, e.reasonCode.toLong())
+                stmt.bindLong(15, e.anomalyFlags.toLong())
+                stmt.bindLong(16, e.dgaScore.toLong())
+                stmt.bindLong(17, e.tier.toLong())
+                stmt.bindLong(18, e.callerEntityId.toLong())
+                stmt.bindLong(19, e.domainEntityId.toLong())
+                stmt.bindLong(20, e.asnOrgIdx.toLong())
+                stmt.bindString(21, e.asnLabel)
+                stmt.bindLong(22, e.beaconPeriodSec.toLong())
                 stmt.executeInsert()
             }
             stmt.close()
@@ -111,7 +130,7 @@ class RadarDatabase(context: Context) :
             RadarFilter.ALL -> null
             RadarFilter.BLOCKED -> "action != 0"
             RadarFilter.SCREEN_OFF -> "(flags & 1) != 0"
-            RadarFilter.TRACKERS -> "(category & $trackerMask) != 0"
+            RadarFilter.TRACKERS -> "(category & $trackerMask) != 0 OR (anomaly_flags & 7) != 0"
         }
         val out = ArrayList<RadarEvent>(limit.coerceAtMost(200))
         readableDatabase.query(
@@ -140,9 +159,42 @@ class RadarDatabase(context: Context) :
                         action = c.getInt(10),
                         category = c.getInt(11),
                         flags = c.getInt(12),
-                        bytes = c.getLong(13)
+                        bytes = c.getLong(13),
+                        reasonCode = c.getInt(14),
+                        anomalyFlags = c.getInt(15),
+                        dgaScore = c.getInt(16),
+                        tier = c.getInt(17),
+                        callerEntityId = c.getInt(18),
+                        domainEntityId = c.getInt(19),
+                        asnOrgIdx = c.getInt(20),
+                        asnLabel = c.getString(21),
+                        beaconPeriodSec = c.getInt(22)
                     )
                 )
+            }
+        }
+        return out
+    }
+
+    // Last 5 blocked domains for active foreground app sorted by breakage likelihood (Tier 2/3/CNAME/retry count)
+    fun queryLastBlockedForUid(uid: Int, limit: Int = 5): List<AppDomainStats> {
+        val out = mutableListOf<AppDomainStats>()
+        val since = System.currentTimeMillis() - 3_600_000L
+        readableDatabase.rawQuery(
+            """
+            SELECT domain, COUNT(*) AS attempts, COUNT(*) AS blocked_cnt,
+                   SUM(bytes) AS total_bytes, MAX(ts_ms) AS last_ts
+            FROM radar_events
+            WHERE uid = ? AND ts_ms >= ? AND action != 0 AND domain != ''
+            GROUP BY domain
+            ORDER BY MAX(CASE WHEN tier IN (2,3) OR (flags & 32) != 0 THEN 1 ELSE 0 END) DESC,
+                     attempts DESC, last_ts DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(uid.toString(), since.toString(), limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(AppDomainStats(c.getString(0), c.getInt(1), c.getInt(2), c.getLong(3), c.getLong(4)))
             }
         }
         return out
@@ -202,11 +254,12 @@ class RadarDatabase(context: Context) :
                    SUM(CASE WHEN action != 0 THEN 1 ELSE 0 END) AS blocked_cnt,
                    SUM(bytes) AS total_bytes,
                    MAX(ts_ms) AS last_ts,
-                   MAX(category) AS top_cat
+                   MAX(category) AS top_cat,
+                   MAX(beacon_period_sec) AS beacon_sec
             FROM radar_events
             WHERE ts_ms >= ? AND (flags & 1) != 0
             GROUP BY uid, host
-            ORDER BY attempts DESC, total_bytes DESC
+            ORDER BY beacon_sec DESC, attempts DESC, total_bytes DESC
             LIMIT ?
             """.trimIndent(),
             arrayOf(since.toString(), (limit * 2).toString())
@@ -217,12 +270,13 @@ class RadarDatabase(context: Context) :
                 val attempts = c.getInt(4)
                 val blocked = c.getInt(5)
                 val topCat = c.getInt(8)
+                val beaconSec = c.getInt(9)
                 val lastFgMs = lastFgMap[pkg]
                 val fgAgoMin = if (lastFgMs != null && lastFgMs > 0L) {
                     ((now - lastFgMs) / 60_000L).coerceAtLeast(0L)
                 } else null
                 val isOsPush = UsageStatsHelper.isLikelyOsPushHost(host)
-                val score = UsageStatsHelper.computeGhostScore(attempts, blocked, topCat, fgAgoMin, isOsPush)
+                val score = UsageStatsHelper.computeGhostScore(attempts, blocked, topCat, fgAgoMin, isOsPush, beaconSec)
                 out.add(
                     GhostPingSummary(
                         uid = c.getInt(0),
@@ -236,7 +290,8 @@ class RadarDatabase(context: Context) :
                         ghostScore = score,
                         isLikelyOsPush = isOsPush,
                         lastFgAgoMin = fgAgoMin,
-                        topCategory = topCat
+                        topCategory = topCat,
+                        beaconPeriodSec = beaconSec
                     )
                 )
             }
@@ -355,8 +410,8 @@ class RadarDatabase(context: Context) :
 
     fun exportCsv(): String {
         val events = queryRecentEvents(RadarFilter.ALL, limit = 5000)
-        val sb = StringBuilder(events.size * 96 + 128)
-        sb.append("timestamp_ms,uid,package,app_name,domain,dst_ip,dst_port,protocol,action,category,screen_off,cellular,cname_block,observe,bytes\n")
+        val sb = StringBuilder(events.size * 128 + 160)
+        sb.append("timestamp_ms,uid,package,app_name,domain,dst_ip,dst_port,protocol,action,reason,tier,asn,dga_score,beacon_s,bytes\n")
         for (e in events) {
             sb.append(e.timestampMs).append(',')
                 .append(e.uid).append(',')
@@ -367,11 +422,11 @@ class RadarDatabase(context: Context) :
                 .append(e.dstPort).append(',')
                 .append(e.protocolLabel).append(',')
                 .append(NativeEngine.actionLabel(e.action)).append(',')
-                .append(NativeEngine.categoryLabel(e.category)).append(',')
-                .append(e.isScreenOff).append(',')
-                .append(e.isCellular).append(',')
-                .append(e.isCnameBlock).append(',')
-                .append(e.isObserve).append(',')
+                .append(csvEsc(NativeEngine.reasonLabel(e.reasonCode, e.beaconPeriodSec))).append(',')
+                .append(if (e.tier == 255) "" else "T${e.tier}").append(',')
+                .append(csvEsc(e.asnLabel)).append(',')
+                .append(e.dgaScore).append(',')
+                .append(e.beaconPeriodSec).append(',')
                 .append(e.bytes).append('\n')
         }
         return sb.toString()
@@ -379,7 +434,7 @@ class RadarDatabase(context: Context) :
 
     companion object {
         private const val DB_NAME = "netpulse_radar.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val MAX_ROWS = 50_000
 
         private fun csvEsc(s: String): String =

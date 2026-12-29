@@ -1,4 +1,5 @@
 #include <arpa/inet.h>
+#include <cstdio>
 #include <cstring>
 #include <jni.h>
 #include <mutex>
@@ -128,6 +129,69 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeMapBrainAssets(
+    JNIEnv*,
+    jobject /*thiz*/,
+    jint rulesFd, jlong rulesOff, jlong rulesLen,
+    jint entFd, jlong entOff, jlong entLen,
+    jint asnFd, jlong asnOff, jlong asnLen
+) {
+    const bool rOk = gEngine.mapRulesFd(static_cast<int>(rulesFd), rulesOff, rulesLen);
+    const bool eOk = gEngine.mapEntitiesFd(static_cast<int>(entFd), entOff, entLen);
+    const bool aOk = gEngine.mapAsnFd(static_cast<int>(asnFd), asnOff, asnLen);
+    return (rOk && eOk && aOk) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeGetEntityInfoForPkg(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring pkgName
+) {
+    if (pkgName == nullptr) return 0;
+    const char* chars = env->GetStringUTFChars(pkgName, nullptr);
+    if (chars == nullptr) return 0;
+    const netpulse::PkgEntityInfo info = gEngine.entityGraph().lookupPackage(chars);
+    env->ReleaseStringUTFChars(pkgName, chars);
+    return static_cast<jint>((static_cast<uint32_t>(info.flags) << 12) | info.entityId);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeGetEntityName(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jint entityId
+) {
+    const char* name = gEngine.entityGraph().entityName(static_cast<uint16_t>(entityId));
+    return env->NewStringUTF(name ? name : "Unknown");
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeGetAsnLabel(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jint orgIdx
+) {
+    const netpulse::AsnInfo info = gEngine.asnMap().getOrg(static_cast<uint16_t>(orgIdx));
+    char buf[160];
+    if (info.asn > 0) {
+        std::snprintf(buf, sizeof(buf), "%s (AS%u)", info.name ? info.name : "Unknown", info.asn);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%s", info.name ? info.name : "Unknown Network");
+    }
+    return env->NewStringUTF(buf);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeGetAsnCategory(
+    JNIEnv*,
+    jobject /*thiz*/,
+    jint orgIdx
+) {
+    return static_cast<jint>(gEngine.asnMap().getOrg(static_cast<uint16_t>(orgIdx)).orgCat);
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_netpulse_guard_engine_NativeEngine_nativeStart(
     JNIEnv* env,
     jobject /*thiz*/,
@@ -219,6 +283,30 @@ Java_com_netpulse_guard_engine_NativeEngine_nativeSetScreenState(
     jboolean sleepShieldActive
 ) {
     gEngine.setScreenState(isScreenOff == JNI_TRUE, sleepShieldActive == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeSetActivityState(
+    JNIEnv*,
+    jobject /*thiz*/,
+    jboolean mediaActive,
+    jint mediaUid,
+    jboolean callActive,
+    jint callUid
+) {
+    gEngine.setActivityState(
+        mediaActive == JNI_TRUE, static_cast<int32_t>(mediaUid),
+        callActive == JNI_TRUE, static_cast<int32_t>(callUid)
+    );
+}
+
+JNIEXPORT void JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeSetForegroundUid(
+    JNIEnv*,
+    jobject /*thiz*/,
+    jint uid
+) {
+    gEngine.setForegroundUid(static_cast<int32_t>(uid));
 }
 
 JNIEXPORT void JNICALL
@@ -318,13 +406,39 @@ Java_com_netpulse_guard_engine_NativeEngine_nativeAddAppDomainRule(
     jobject /*thiz*/,
     jint uid,
     jstring domain,
-    jboolean isAllow
+    jboolean isAllow,
+    jboolean isSelfHealed
 ) {
     if (domain == nullptr) return;
     const char* chars = env->GetStringUTFChars(domain, nullptr);
     if (chars != nullptr) {
-        gEngine.addStagingAppDomain(static_cast<int32_t>(uid), chars, isAllow == JNI_TRUE);
+        gEngine.addStagingAppDomain(
+            static_cast<int32_t>(uid), chars,
+            isAllow == JNI_TRUE, isSelfHealed == JNI_TRUE
+        );
         env->ReleaseStringUTFChars(domain, chars);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeAddStagingAppMeta(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jint uid,
+    jint entityId,
+    jint pkgFlags,
+    jstring pkgName
+) {
+    if (pkgName == nullptr) return;
+    const char* chars = env->GetStringUTFChars(pkgName, nullptr);
+    if (chars != nullptr) {
+        gEngine.addStagingAppMeta(
+            static_cast<int32_t>(uid),
+            static_cast<uint16_t>(entityId & 0xFFFF),
+            static_cast<uint8_t>(pkgFlags & 0xFF),
+            chars
+        );
+        env->ReleaseStringUTFChars(pkgName, chars);
     }
 }
 
@@ -396,15 +510,28 @@ Java_com_netpulse_guard_engine_NativeEngine_nativeDrainEventsInto(
     return static_cast<jint>(gEngine.drainEventsInto(addr, static_cast<size_t>(cap)));
 }
 
+JNIEXPORT jint JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeDrainAlertsInto(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jobject directBuffer
+) {
+    if (directBuffer == nullptr) return 0;
+    auto* addr = static_cast<uint8_t*>(env->GetDirectBufferAddress(directBuffer));
+    const jlong cap = env->GetDirectBufferCapacity(directBuffer);
+    if (addr == nullptr || cap <= 0) return 0;
+    return static_cast<jint>(gEngine.drainAlertsInto(addr, static_cast<size_t>(cap)));
+}
+
 JNIEXPORT void JNICALL
 Java_com_netpulse_guard_engine_NativeEngine_nativeGetStats(
     JNIEnv* env,
     jobject /*thiz*/,
     jlongArray outStats
 ) {
-    if (outStats == nullptr || env->GetArrayLength(outStats) < 12) return;
+    if (outStats == nullptr || env->GetArrayLength(outStats) < 16) return;
     const netpulse::EngineStats s = gEngine.getStats();
-    jlong vals[12] = {
+    jlong vals[16] = {
         static_cast<jlong>(s.packetsIn),
         static_cast<jlong>(s.packetsOut),
         static_cast<jlong>(s.bytesAllowed),
@@ -417,8 +544,31 @@ Java_com_netpulse_guard_engine_NativeEngine_nativeGetStats(
         static_cast<jlong>(s.droppedEvents),
         static_cast<jlong>(s.activeTcp),
         static_cast<jlong>(s.activeUdp),
+        static_cast<jlong>(s.firstPartyAllowed),
+        static_cast<jlong>(s.tier0Allowed),
+        static_cast<jlong>(s.dgaFlagged),
+        static_cast<jlong>(s.beaconsDetected),
     };
-    env->SetLongArrayRegion(outStats, 0, 12, vals);
+    env->SetLongArrayRegion(outStats, 0, 16, vals);
+}
+
+JNIEXPORT jintArray JNICALL
+Java_com_netpulse_guard_engine_NativeEngine_nativeGetBrainCounts(
+    JNIEnv* env,
+    jobject /*thiz*/
+) {
+    const auto& r = gEngine.tieredRules();
+    jint vals[6] = {
+        static_cast<jint>(r.tier0Count()),
+        static_cast<jint>(r.tier1Count()),
+        static_cast<jint>(r.tier2Count()),
+        static_cast<jint>(r.tier3Count()),
+        static_cast<jint>(r.cdnSkipCount()),
+        static_cast<jint>(gEngine.asnMap().v4Count() + gEngine.asnMap().v6Count()),
+    };
+    jintArray arr = env->NewIntArray(6);
+    if (arr != nullptr) env->SetIntArrayRegion(arr, 0, 6, vals);
+    return arr;
 }
 
 } // extern "C"

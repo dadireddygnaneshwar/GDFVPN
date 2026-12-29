@@ -116,6 +116,7 @@ fun AppsMatrixScreen(
                 AppsFilter.USER -> !app.isSystem
                 AppsFilter.SYSTEM -> app.isSystem
                 AppsFilter.BLOCKED -> rule.hasAnyBlock || rule.bypassVpn
+                AppsFilter.CRITICAL -> app.isCriticalAutoProtected
                 AppsFilter.OBSERVING -> rule.observeMode
                 AppsFilter.CHATTIEST -> (bgChatterByUid[app.uid] ?: 0) > 0
             }
@@ -268,10 +269,39 @@ fun AppsMatrixScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(app.label, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
                             Text(
-                                "${app.packageName} · UID ${app.uid}",
+                                "${app.packageName} · UID ${app.uid}" +
+                                    (if (app.entityName.isNotEmpty()) " · ${app.entityName}" else ""),
                                 style = MonoTabular.copy(fontSize = 10.5.sp, color = TextSecondary),
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text("SMART PROFILE", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextMuted)
+                    Spacer(Modifier.height(5.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        for (prof in com.netpulse.guard.model.AppSmartProfile.entries) {
+                            val selected = rule.smartProfile == prof
+                            val accent = when (prof) {
+                                com.netpulse.guard.model.AppSmartProfile.TRANSPARENT -> WarningAmber
+                                com.netpulse.guard.model.AppSmartProfile.SMART_BALANCED -> ShieldEmerald
+                                com.netpulse.guard.model.AppSmartProfile.STRICT_PRIVACY -> RadarCyan
+                                com.netpulse.guard.model.AppSmartProfile.OFFLINE_JAIL -> BlockedCrimson
+                            }
+                            Text(
+                                text = prof.shortLabel,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (selected) OledBlack else TextSecondary,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) accent else PanelElevated)
+                                    .border(1.dp, if (selected) accent else PanelStroke, RoundedCornerShape(8.dp))
+                                    .clickable { onUpdateAppRule(app.uid, rule.withProfile(prof)) }
+                                    .padding(vertical = 7.dp),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
                             )
                         }
                     }
@@ -402,7 +432,7 @@ fun AppsMatrixScreen(
                                 modifier = Modifier.weight(1f)
                             )
                             Text(
-                                text = if (ov.isAllow) "ALLOW" else "BLOCK",
+                                text = if (ov.isSelfHealed) "HEALED" else if (ov.isAllow) "ALLOW" else "BLOCK",
                                 fontSize = 9.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = if (ov.isAllow) ShieldEmerald else BlockedCrimson
@@ -527,15 +557,37 @@ private fun AppMatrixRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
-                if (rule.bypassVpn) {
+                if (app.isCriticalAutoProtected) {
                     Text(
-                        text = "BYPASS",
-                        fontSize = 8.sp,
+                        text = "BANK/UPI",
+                        fontSize = 7.5.sp,
                         fontWeight = FontWeight.Bold,
-                        color = WarningAmber,
+                        color = ShieldEmerald,
                         modifier = Modifier
                             .clip(RoundedCornerShape(4.dp))
-                            .background(WarningAmber.copy(alpha = 0.15f))
+                            .background(ShieldEmerald.copy(alpha = 0.14f))
+                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                    )
+                }
+                if (rule.offlineJail || rule.strictProfile || rule.bypassVpn) {
+                    val bText = when {
+                        rule.offlineJail -> "JAIL"
+                        rule.strictProfile -> "STRICT"
+                        else -> "PASS"
+                    }
+                    val bColor = when {
+                        rule.offlineJail -> BlockedCrimson
+                        rule.strictProfile -> RadarCyan
+                        else -> WarningAmber
+                    }
+                    Text(
+                        text = bText,
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = bColor,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(bColor.copy(alpha = 0.15f))
                             .padding(horizontal = 4.dp, vertical = 1.dp)
                     )
                 }

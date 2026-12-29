@@ -4,9 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.VpnService
@@ -20,12 +22,15 @@ import com.netpulse.guard.NetPulseApp
 import com.netpulse.guard.R
 import com.netpulse.guard.data.HostsParser
 import com.netpulse.guard.engine.NativeEngine
+import com.netpulse.guard.model.BreakageAlertItem
 import com.netpulse.guard.model.FirewallMode
 import com.netpulse.guard.model.NetworkKind
 import com.netpulse.guard.model.NetworkSnapshot
 import com.netpulse.guard.model.UpstreamDnsMode
+import com.netpulse.guard.monitor.ActivityStateMonitor
 import com.netpulse.guard.monitor.NetworkStateMonitor
 import com.netpulse.guard.monitor.ScreenStateMonitor
+import com.netpulse.guard.monitor.UsageStatsHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,12 +51,16 @@ class NetPulseVpnService : VpnService() {
     private var drainJob: Job? = null
     private var networkMonitor: NetworkStateMonitor? = null
     private var screenMonitor: ScreenStateMonitor? = null
+    private var activityMonitor: ActivityStateMonitor? = null
+    private var pkgReceiverRegistered = false
     private lateinit var cm: ConnectivityManager
     private lateinit var app: NetPulseApp
 
     private val eventBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(NativeEngine.EVENT_RECORD_SIZE * 256).order(ByteOrder.nativeOrder())
-    private val statsArray = LongArray(12)
+    private val alertBuffer: ByteBuffer =
+        ByteBuffer.allocateDirect(NativeEngine.ALERT_RECORD_SIZE * 32).order(ByteOrder.nativeOrder())
+    private val statsArray = LongArray(16)
 
     // Short-lived (proto:localPort -> (uid, tsMs)) cache for ultra-fast UDP/QUIC socket races
     private val recentLocalPortUid = ConcurrentHashMap<Int, Pair<Int, Long>>()
@@ -61,11 +70,25 @@ class NetPulseVpnService : VpnService() {
     @Volatile
     private var activeNetKind = NetworkKind.OFFLINE
 
+    private val packageAddedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_PACKAGE_ADDED) {
+                serviceScope.launch {
+                    val count = app.appInfos.applySmartCriticalAutoProtection(app.prefs, forceScanAll = true)
+                    if (count > 0 && running) {
+                        val total = app.blocklists.loadIntoNativeEngine()
+                        app.controller.onRulesReloaded(total)
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         app = application as NetPulseApp
         cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        createNotificationChannel()
+        createNotificationChannels()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -140,12 +163,8 @@ class NetPulseVpnService : VpnService() {
         super.onDestroy()
     }
 
-    // Invoked via JNI from netpulse-tun worker thread before every upstream socket connect()
     fun protectSocket(fd: Int): Boolean = protect(fd)
 
-    // Invoked immediately via JNI on the first packet of a new 5-tuple flow.
-    // Normalizes IPv4-mapped IPv6 addresses (::ffff:x.x.x.x) and falls back to a
-    // short-lived (localPort, proto) -> uid cache for rapid UDP/QUIC bursts.
     fun lookupOwnerUid(
         proto: Int,
         isIpv6: Int,
@@ -181,7 +200,6 @@ class NetPulseVpnService : VpnService() {
             return resolved
         }
 
-        // Rapid UDP/QUIC race fallback: socket may have closed before binder IPC finished
         recentLocalPortUid[key]?.let { (uid, ts) ->
             if (now - ts <= 15_000L) return uid
             recentLocalPortUid.remove(key)
@@ -197,10 +215,11 @@ class NetPulseVpnService : VpnService() {
             stopSelf()
             return
         }
+        NativeEngine.ensureBrainMapped(this)
 
         val settings = app.prefs.settings.value
         val builder = Builder()
-            .setSession("NetPulse Guard")
+            .setSession("NetPulse Guard v2")
             .setMtu(1500)
             .addAddress(TUN_IPV4, 32)
             .addDnsServer(VIRTUAL_DNS_IPV4)
@@ -208,14 +227,13 @@ class NetPulseVpnService : VpnService() {
         when (settings.engineMode) {
             FirewallMode.FULL_FIREWALL -> {
                 builder.addRoute("0.0.0.0", 0)
-                // True Dual-Stack 5G: route IPv6 into TUN for native dual-stack forwarding!
                 runCatching {
                     builder.addAddress(TUN_IPV6, 128)
                     builder.addRoute("::", 0)
                 }.onFailure {
                     Log.w(TAG, "IPv6 TUN route unavailable on this ROM: ${it.message}")
                 }
-                // Critical self-loop protection + user-exempted banking/UPI apps
+                // Critical self-loop protection + Transparent banking/UPI/critical apps
                 runCatching { builder.addDisallowedApplication(packageName) }
                 val allAppsByUid = app.appInfos.getInstalledApps().groupBy { it.uid }
                 val now = System.currentTimeMillis()
@@ -239,8 +257,6 @@ class NetPulseVpnService : VpnService() {
             }
 
             FirewallMode.LITE_BLACKHOLE -> {
-                // Ultra-low-battery mode: ONLY blocked apps enter TUN via addAllowedApplication().
-                // Allowed apps bypass the VPN entirely at kernel speed!
                 val allAppsByUid = app.appInfos.getInstalledApps().groupBy { it.uid }
                 val netSnap = networkMonitor?.snapshot?.value ?: NetworkStateMonitor(this).refresh()
                 val isCell = netSnap.kind == NetworkKind.CELLULAR
@@ -249,7 +265,7 @@ class NetPulseVpnService : VpnService() {
 
                 for ((uid, flags) in app.prefs.appRules.value) {
                     if (flags.bypassVpn) continue
-                    val shouldBlock = (isWifi && flags.blockWifi) || (isCell && flags.blockCellular)
+                    val shouldBlock = flags.offlineJail || (isWifi && flags.blockWifi) || (isCell && flags.blockCellular)
                     if (shouldBlock) {
                         allAppsByUid[uid]?.forEach { info ->
                             if (info.packageName != packageName) blockedPkgs.add(info.packageName)
@@ -258,7 +274,6 @@ class NetPulseVpnService : VpnService() {
                 }
 
                 if (blockedPkgs.isEmpty()) {
-                    // Nothing blocked on current transport: capture only unused dummy /32 so zero traffic enters TUN
                     builder.addRoute(DUMMY_BLACKHOLE_IPV4, 32)
                     runCatching { builder.addAllowedApplication(packageName) }
                 } else {
@@ -289,9 +304,14 @@ class NetPulseVpnService : VpnService() {
         tunInterface = pfd
         app.prefs.wasFirewallEnabled = true
 
+        if (!pkgReceiverRegistered) {
+            val f = IntentFilter(Intent.ACTION_PACKAGE_ADDED).apply { addDataScheme("package") }
+            runCatching { registerReceiver(packageAddedReceiver, f) }
+            pkgReceiverRegistered = true
+        }
+
         networkMonitor = NetworkStateMonitor(this) { snap ->
             app.controller.updateNetworkSnapshot(snap)
-            // Inform Android about physical underlying network for seamless Wi-Fi <-> 5G handoff
             snap.underlyingNetwork?.let { physNet ->
                 runCatching { setUnderlyingNetworks(arrayOf(physNet)) }
             }
@@ -301,11 +321,16 @@ class NetPulseVpnService : VpnService() {
             if (running && app.prefs.settings.value.engineMode == FirewallMode.LITE_BLACKHOLE &&
                 prevKind != NetworkKind.OFFLINE && snap.kind != NetworkKind.OFFLINE && prevKind != snap.kind
             ) {
-                // In Lite Blackhole mode, Wi-Fi <-> 5G switch updates allowedApplication list
                 serviceScope.launch {
                     stopTunnel(clearPref = false)
                     startTunnel()
                 }
+            }
+        }.also { it.start() }
+
+        activityMonitor = ActivityStateMonitor(this) { mediaActive, mediaUid, callActive, callUid ->
+            if (running) {
+                NativeEngine.nativeSetActivityState(mediaActive, mediaUid, callActive, callUid)
             }
         }.also { it.start() }
 
@@ -315,6 +340,7 @@ class NetPulseVpnService : VpnService() {
             graceSecondsProvider = { app.prefs.settings.value.sleepShieldGraceSec },
             onStateChanged = { screenOff, sleepActive ->
                 app.controller.isScreenInteractive = !screenOff
+                activityMonitor?.refreshNow()
                 if (running) {
                     NativeEngine.nativeSetScreenState(screenOff, sleepActive)
                 }
@@ -334,6 +360,7 @@ class NetPulseVpnService : VpnService() {
                 app.controller.isScreenInteractive = !it.isScreenOff.value
                 NativeEngine.nativeSetScreenState(it.isScreenOff.value, it.sleepShieldActive.value)
             }
+            activityMonitor?.refreshNow()
 
             val ok = NativeEngine.nativeStart(
                 pfd.fd,
@@ -363,6 +390,12 @@ class NetPulseVpnService : VpnService() {
         networkMonitor = null
         screenMonitor?.stop()
         screenMonitor = null
+        activityMonitor?.stop()
+        activityMonitor = null
+        if (pkgReceiverRegistered) {
+            runCatching { unregisterReceiver(packageAddedReceiver) }
+            pkgReceiverRegistered = false
+        }
 
         if (NativeEngine.ensureLoaded()) {
             NativeEngine.nativeStop()
@@ -389,10 +422,25 @@ class NetPulseVpnService : VpnService() {
         drainJob?.cancel()
         drainJob = serviceScope.launch {
             var tick = 0
+            var lastFgPollMs = 0L
             while (isActive && running) {
                 val activeUi = app.controller.isUiVisible && app.controller.isScreenInteractive
-                // 750ms batch flush when actively viewing Radar; throttle to 5s when screen off/backgrounded
-                delay(if (activeUi) 750L else 5000L)
+                val screenOn = app.controller.isScreenInteractive
+                delay(if (activeUi) 750L else if (screenOn) 1500L else 5000L)
+
+                // Track foreground UID every 2s *only while screen is ON* for Breakage Detector
+                val nowMs = System.currentTimeMillis()
+                if (screenOn && nowMs - lastFgPollMs >= 2000L) {
+                    lastFgPollMs = nowMs
+                    val fgPkg = UsageStatsHelper.queryForegroundPackage(this@NetPulseVpnService)
+                    if (fgPkg != null) {
+                        val fgUid = app.appInfos.getInstalledApps().firstOrNull { it.packageName == fgPkg }?.uid ?: -1
+                        if (fgUid >= 10000) {
+                            NativeEngine.nativeSetForegroundUid(fgUid)
+                            app.controller.setActiveForegroundUid(fgUid)
+                        }
+                    }
+                }
 
                 // Check 10-min Break-Glass auto-reverts
                 if (app.prefs.purgeExpiredBreakGlass()) {
@@ -400,27 +448,106 @@ class NetPulseVpnService : VpnService() {
                     app.controller.onRulesReloaded(total)
                 }
 
+                // Drain flow events
                 val count = NativeEngine.nativeDrainEventsInto(eventBuffer)
                 if (count > 0) {
                     val events = NativeEngine.decodeEventBuffer(eventBuffer, count) { uid ->
                         app.appInfos.resolveUid(uid)
                     }
+                    // Fallback foreground UID when Usage Access isn't granted
+                    if (screenOn && !UsageStatsHelper.hasUsageAccess(this@NetPulseVpnService)) {
+                        events.lastOrNull { it.uid >= 10000 }?.let { ev ->
+                            NativeEngine.nativeSetForegroundUid(ev.uid)
+                            app.controller.setActiveForegroundUid(ev.uid)
+                        }
+                    }
                     app.radarDb.insertBatchAndPrune(events, app.prefs.settings.value.retentionHours)
                     app.controller.notifyNewEvents(events)
+                }
+
+                // Drain Breakage & Anomaly alerts
+                val alertCount = NativeEngine.nativeDrainAlertsInto(alertBuffer)
+                if (alertCount > 0) {
+                    val alerts = NativeEngine.decodeAlertBuffer(alertBuffer, alertCount) { uid ->
+                        app.appInfos.resolveUid(uid)
+                    }
+                    app.controller.onNewAlerts(alerts)
+                    for (a in alerts) {
+                        postAlertNotification(a)
+                    }
                 }
 
                 NativeEngine.nativeGetStats(statsArray)
                 app.controller.updateEngineStats(statsArray)
 
-                // Periodic cleanup of stale localPort fallback cache entries
                 if (++tick % 12 == 0) {
-                    val now = System.currentTimeMillis()
-                    recentLocalPortUid.entries.removeIf { now - it.value.second > 20_000L }
+                    recentLocalPortUid.entries.removeIf { nowMs - it.value.second > 20_000L }
                     val blocked = statsArray[5]
                     val nm = getSystemService(NotificationManager::class.java)
                     nm.notify(NOTIF_ID, buildNotification(app.prefs.settings.value.engineMode, blocked))
                 }
             }
+        }
+    }
+
+    private fun postAlertNotification(alert: BreakageAlertItem) {
+        val nm = getSystemService(NotificationManager::class.java)
+        val notifId = 2000 + (alert.uid and 0x3FF)
+
+        if (alert.kind == NativeEngine.ALERT_RETRY_STORM || alert.kind == NativeEngine.ALERT_ZERO_PAYLOAD_STALL) {
+            val allow10Intent = Intent(this, RepairActionReceiver::class.java).apply {
+                action = RepairActionReceiver.ACTION_ALLOW_10M
+                putExtra(RepairActionReceiver.EXTRA_UID, alert.uid)
+                putExtra(RepairActionReceiver.EXTRA_DOMAIN, alert.domain)
+                putExtra(RepairActionReceiver.EXTRA_PACKAGE, alert.packageName)
+                putExtra(RepairActionReceiver.EXTRA_NOTIF_ID, notifId)
+            }
+            val permIntent = Intent(this, RepairActionReceiver::class.java).apply {
+                action = RepairActionReceiver.ACTION_FIX_PERMANENT
+                putExtra(RepairActionReceiver.EXTRA_UID, alert.uid)
+                putExtra(RepairActionReceiver.EXTRA_DOMAIN, alert.domain)
+                putExtra(RepairActionReceiver.EXTRA_PACKAGE, alert.packageName)
+                putExtra(RepairActionReceiver.EXTRA_NOTIF_ID, notifId)
+            }
+            val pi10 = PendingIntent.getBroadcast(
+                this, notifId * 2, allow10Intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val piPerm = PendingIntent.getBroadcast(
+                this, notifId * 2 + 1, permIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val detail = if (alert.kind == NativeEngine.ALERT_RETRY_STORM) {
+                "Blocked ${alert.domain} (${alert.metric} retries)."
+            } else {
+                "Blocked ${alert.domain} (low data stall)."
+            }
+            val n = Notification.Builder(this, REPAIR_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_shield_tile)
+                .setContentTitle("Is ${alert.appName} stuck?")
+                .setContentText(detail)
+                .setAutoCancel(true)
+                .addAction(Notification.Action.Builder(null, "Allow 10m (Test Fix)", pi10).build())
+                .addAction(Notification.Action.Builder(null, "Fix Permanently", piPerm).build())
+                .build()
+            runCatching { nm.notify(notifId, n) }
+        } else if (alert.kind == NativeEngine.ALERT_HIGH_UPLOAD_ANOMALY) {
+            val blockBgIntent = Intent(this, RepairActionReceiver::class.java).apply {
+                action = RepairActionReceiver.ACTION_BLOCK_BG_NOW
+                putExtra(RepairActionReceiver.EXTRA_UID, alert.uid)
+                putExtra(RepairActionReceiver.EXTRA_DOMAIN, alert.domain)
+                putExtra(RepairActionReceiver.EXTRA_PACKAGE, alert.packageName)
+                putExtra(RepairActionReceiver.EXTRA_NOTIF_ID, notifId)
+            }
+            val piBlock = PendingIntent.getBroadcast(
+                this, notifId * 3, blockBgIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val n = Notification.Builder(this, REPAIR_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_shield_tile)
+                .setContentTitle("High BG Upload: ${alert.appName}")
+                .setContentText("Uploaded ${alert.metric} KB while screen was locked.")
+                .setAutoCancel(true)
+                .addAction(Notification.Action.Builder(null, "Block Background Now", piBlock).build())
+                .build()
+            runCatching { nm.notify(notifId, n) }
         }
     }
 
@@ -482,39 +609,45 @@ class NetPulseVpnService : VpnService() {
         }
     }
 
-    private fun createNotificationChannel() {
+    private fun createNotificationChannels() {
         val nm = getSystemService(NotificationManager::class.java)
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            getString(R.string.notif_channel_name),
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            description = getString(R.string.notif_channel_desc)
-            setShowBadge(false)
-        }
-        nm.createNotificationChannel(channel)
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, getString(R.string.notif_channel_name), NotificationManager.IMPORTANCE_LOW).apply {
+                description = getString(R.string.notif_channel_desc)
+                setShowBadge(false)
+            }
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(REPAIR_CHANNEL_ID, "Self-Healing & Alerts", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Silent repair prompts and background upload alerts"
+                setShowBadge(false)
+            }
+        )
     }
 
     private fun buildNotification(mode: FirewallMode, blockedSession: Long): Notification {
         val openPi = PendingIntent.getActivity(
-            this,
-            0,
+            this, 0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val stopIntent = Intent(this, NetPulseVpnService::class.java).apply { action = ACTION_STOP }
+        val repairPi = PendingIntent.getActivity(
+            this, 2,
+            Intent(this, MainActivity::class.java).apply { putExtra(MainActivity.EXTRA_OPEN_REPAIR, true) },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         val stopPi = PendingIntent.getService(
-            this,
-            1,
-            stopIntent,
+            this, 1,
+            Intent(this, NetPulseVpnService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_shield_tile)
-            .setContentTitle("NetPulse Guard · ${mode.label}")
-            .setContentText("Local firewall active · $blockedSession blocked this session")
+            .setContentTitle("NetPulse Guard v2 · ${mode.label}")
+            .setContentText("Context-aware firewall · $blockedSession blocked this session")
             .setContentIntent(openPi)
             .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "Fix App", repairPi).build())
             .addAction(Notification.Action.Builder(null, "Stop", stopPi).build())
             .build()
     }
@@ -522,6 +655,7 @@ class NetPulseVpnService : VpnService() {
     companion object {
         private const val TAG = "NetPulseVpnService"
         private const val CHANNEL_ID = "netpulse_firewall"
+        private const val REPAIR_CHANNEL_ID = "netpulse_repair"
         private const val NOTIF_ID = 1001
         private const val TUN_IPV4 = "10.111.222.1"
         private const val VIRTUAL_DNS_IPV4 = "10.111.222.2"
@@ -546,11 +680,8 @@ class NetPulseVpnService : VpnService() {
         }
 
         internal fun normalizeSocketBytes(isIpv6: Boolean, hi: Long, lo: Long): ByteArray {
-            if (!isIpv6) {
-                return intToBytes(lo.toInt())
-            }
+            if (!isIpv6) return intToBytes(lo.toInt())
             val b16 = longPairToBytes(hi, lo)
-            // Normalize IPv4-mapped IPv6 (::ffff:x.x.x.x) to 4-byte IPv4 for getConnectionOwnerUid()
             var isMapped = true
             for (i in 0 until 10) {
                 if (b16[i] != 0.toByte()) {

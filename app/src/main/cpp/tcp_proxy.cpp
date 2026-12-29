@@ -17,6 +17,7 @@ namespace netpulse {
 namespace {
 
 static constexpr uint64_t kFdKindTcp = 4ull << 32;
+static constexpr uint64_t kDrainTransferThresholdBytes = 128ull * 1024ull;
 
 inline bool seqLt(uint32_t a, uint32_t b) noexcept {
     return static_cast<int32_t>(a - b) < 0;
@@ -40,6 +41,13 @@ inline FlowKey makeFlowKey(const ParsedPacket& parsed) noexcept {
     k.protocol = parsed.protocol;
     k.isIpv6 = (s6 || d6) ? 1 : 0;
     return k;
+}
+
+inline BlockAction actionForTcpDecision(const DomainDecision& dec, bool isSni) noexcept {
+    if (dec.isAppOverride) return ACTION_BLOCKED_APP_DOMAIN;
+    if (dec.reasonCode == REASON_SUSPECT_DGA) return ACTION_BLOCKED_DGA;
+    if (dec.reasonCode == REASON_TIER3_STRICT) return ACTION_BLOCKED_TIER3_STRICT;
+    return isSni ? ACTION_BLOCKED_SNI_DOMAIN : ACTION_BLOCKED_DNS_DOMAIN;
 }
 
 } // namespace
@@ -232,7 +240,11 @@ bool TcpProxy::flushToUpstream(size_t idx, uint64_t nowMs) noexcept {
         if (sent > 0) {
             s.toUpOff = static_cast<uint16_t>(s.toUpOff + static_cast<size_t>(sent));
             s.lastActiveMs = nowMs;
-            ctx_->addAllowedBytes(static_cast<uint64_t>(sent));
+            s.totalBytesTransferred += static_cast<uint64_t>(sent);
+            if (s.openedScreenOn && s.totalBytesTransferred > kDrainTransferThresholdBytes) {
+                s.isDrainTransfer = true;
+            }
+            ctx_->addAllowedBytes(s.uid, static_cast<uint64_t>(sent), true, s.isDrainTransfer);
         } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             break;
         } else {
@@ -318,38 +330,41 @@ bool TcpProxy::processSniOrQueue(
     const bool observeMode = ctx_->isAppObserveMode(s.uid);
     if (res == SniResult::FOUND && sniLen > 0) {
         copyCStr(s.domain, sizeof(s.domain), sniHost, sniLen);
-        bool isAppOverride = false;
-        const TrieMatch match = ctx_->matchDomain(s.uid, std::string_view(sniHost, sniLen), isAppOverride);
-        if (match.isBlocked && (!observeMode || isAppOverride)) {
+        const DomainDecision dec = ctx_->evaluateDomainDecision(s.uid, std::string_view(sniHost, sniLen), false);
+        s.isTier0Push = (dec.tier == 0 || dec.isOsPush);
+        if (dec.isBlocked && (!observeMode || dec.isAppOverride)) {
             ctx_->recordEvent(
                 nowMs, s.uid, s.clientPort, s.dstPort, PROTO_TCP,
-                isAppOverride ? ACTION_BLOCKED_APP_DOMAIN : ACTION_BLOCKED_SNI_DOMAIN,
-                match.effectiveCategory,
+                actionForTcpDecision(dec, true),
+                dec.effectiveCategory,
                 static_cast<uint8_t>(s.evtFlags | EVT_FLAG_SNI_MATCH),
-                static_cast<uint32_t>(inspectLen), s.dstIp, s.isIpv6, sniHost
+                static_cast<uint32_t>(inspectLen), s.dstIp, s.isIpv6, sniHost,
+                &dec, dec.reasonCode
             );
             closeSession(idx, true);
             return false;
         }
         const uint8_t loggedFlags = static_cast<uint8_t>(
-            s.evtFlags | EVT_FLAG_SNI_MATCH | ((observeMode && match.isBlocked) ? EVT_FLAG_OBSERVE : 0)
+            s.evtFlags | EVT_FLAG_SNI_MATCH | ((observeMode && dec.isBlocked) ? EVT_FLAG_OBSERVE : 0)
         );
         ctx_->recordEvent(
             nowMs, s.uid, s.clientPort, s.dstPort, PROTO_TCP,
             ACTION_ALLOWED,
-            (observeMode && match.isBlocked) ? match.effectiveCategory : CAT_NONE,
+            (observeMode && dec.isBlocked) ? dec.effectiveCategory : static_cast<uint8_t>(CAT_NONE),
             loggedFlags,
-            static_cast<uint32_t>(inspectLen), s.dstIp, s.isIpv6, sniHost
+            static_cast<uint32_t>(inspectLen), s.dstIp, s.isIpv6, sniHost,
+            &dec, (observeMode && dec.isBlocked) ? static_cast<uint8_t>(REASON_OBSERVE_ONLY) : dec.reasonCode
         );
     } else if (s.domain[0] != '\0') {
-        bool isAppOverride = false;
-        const TrieMatch match = ctx_->matchDomain(s.uid, s.domain, isAppOverride);
-        if (match.isBlocked && (!observeMode || isAppOverride)) {
+        const DomainDecision dec = ctx_->evaluateDomainDecision(s.uid, s.domain, false);
+        s.isTier0Push = (dec.tier == 0 || dec.isOsPush);
+        if (dec.isBlocked && (!observeMode || dec.isAppOverride)) {
             ctx_->recordEvent(
                 nowMs, s.uid, s.clientPort, s.dstPort, PROTO_TCP,
-                isAppOverride ? ACTION_BLOCKED_APP_DOMAIN : ACTION_BLOCKED_DNS_DOMAIN,
-                match.effectiveCategory, s.evtFlags,
-                static_cast<uint32_t>(inspectLen), s.dstIp, s.isIpv6, s.domain
+                actionForTcpDecision(dec, false),
+                dec.effectiveCategory, s.evtFlags,
+                static_cast<uint32_t>(inspectLen), s.dstIp, s.isIpv6, s.domain,
+                &dec, dec.reasonCode
             );
             closeSession(idx, true);
             return false;
@@ -399,44 +414,48 @@ void TcpProxy::handlePacket(
 
         char domainHint[128]{};
         ctx_->reverseDns().lookup(parsed.dstIp, parsed.isIpv6, nowMs, domainHint);
+        const bool hasHint = (domainHint[0] != '\0');
+        DomainDecision dec{};
+        if (hasHint) {
+            dec = ctx_->evaluateDomainDecision(uid, domainHint, false);
+        }
+        const bool isTier0 = (dec.tier == 0 || dec.isOsPush);
 
-        // True Dual-Stack IPv6: no blanket post-connect IPv6 drop!
-        // (Optional IPv4-only fallback happens cleanly via DNS AAAA NODATA suppression.)
-
-        // Strict DNS Guard: block TCP:853 (DoT) and public DoH bootstrap IPs on port 443
-        if (ctx_->strictDnsGuard() && !ctx_->isAppBypassed(uid) &&
+        // Strict DNS Guard (global OR per-app Strict Privacy)
+        if ((ctx_->strictDnsGuard() || ctx_->isAppStrict(uid)) && !ctx_->isAppBypassed(uid) && !dec.isSelfHealed &&
             (parsed.dstPort == 853 || (parsed.dstPort == 443 && isPublicDohBootstrapIp(parsed.dstIp, parsed.isIpv6)))) {
             const size_t rstLen = buildSyntheticTcpRst(parsed, txBuf_, sizeof(txBuf_));
             if (rstLen > 0) ctx_->writeTun(txBuf_, rstLen);
             ctx_->recordEvent(nowMs, uid, parsed.srcPort, parsed.dstPort, PROTO_TCP,
                               ACTION_BLOCKED_STRICT_DNS, CAT_NONE, evtFlags,
-                              static_cast<uint32_t>(rawLen), parsed.dstIp, parsed.isIpv6, domainHint);
+                              static_cast<uint32_t>(rawLen), parsed.dstIp, parsed.isIpv6, domainHint,
+                              hasHint ? &dec : nullptr, REASON_STRICT_DNS);
             return;
         }
 
-        // Per-app firewall rule check (Wi-Fi / Cellular / Screen-Off / Sleep Shield)
-        const BlockAction appAction = ctx_->evaluateAppPolicy(uid);
+        // Activity-aware per-app firewall check (protects OS UIDs, calls, media, Tier-0 push)
+        uint8_t appReason = REASON_ALLOWED_NORMAL;
+        const BlockAction appAction = ctx_->evaluateAppPolicy(uid, isTier0, false, &appReason);
         if (appAction != ACTION_ALLOWED) {
             const size_t rstLen = buildSyntheticTcpRst(parsed, txBuf_, sizeof(txBuf_));
             if (rstLen > 0) ctx_->writeTun(txBuf_, rstLen);
             ctx_->recordEvent(nowMs, uid, parsed.srcPort, parsed.dstPort, PROTO_TCP,
                               appAction, CAT_NONE, evtFlags,
-                              static_cast<uint32_t>(rawLen), parsed.dstIp, parsed.isIpv6, domainHint);
+                              static_cast<uint32_t>(rawLen), parsed.dstIp, parsed.isIpv6, domainHint,
+                              hasHint ? &dec : nullptr, appReason);
             return;
         }
 
-        // Pre-block if reverse-DNS maps to a blocked domain (unless Observe Mode)
-        if (domainHint[0] != '\0') {
-            bool isAppOv = false;
-            const TrieMatch dm = ctx_->matchDomain(uid, domainHint, isAppOv);
+        // Pre-block if reverse-DNS maps to a blocked domain
+        if (hasHint) {
             const bool observeMode = ctx_->isAppObserveMode(uid);
-            if (dm.isBlocked && (!observeMode || isAppOv)) {
+            if (dec.isBlocked && (!observeMode || dec.isAppOverride)) {
                 const size_t rstLen = buildSyntheticTcpRst(parsed, txBuf_, sizeof(txBuf_));
                 if (rstLen > 0) ctx_->writeTun(txBuf_, rstLen);
                 ctx_->recordEvent(nowMs, uid, parsed.srcPort, parsed.dstPort, PROTO_TCP,
-                                  isAppOv ? ACTION_BLOCKED_APP_DOMAIN : ACTION_BLOCKED_DNS_DOMAIN,
-                                  dm.effectiveCategory, evtFlags,
-                                  static_cast<uint32_t>(rawLen), parsed.dstIp, parsed.isIpv6, domainHint);
+                                  actionForTcpDecision(dec, false), dec.effectiveCategory, evtFlags,
+                                  static_cast<uint32_t>(rawLen), parsed.dstIp, parsed.isIpv6, domainHint,
+                                  &dec, dec.reasonCode);
                 return;
             }
         }
@@ -492,6 +511,8 @@ void TcpProxy::handlePacket(
         s = Session{};
         s.state = (rc == 0) ? State::ESTABLISHED : State::SYN_SENT;
         s.isIpv6 = parsed.isIpv6;
+        s.openedScreenOn = !ctx_->isScreenOff();
+        s.isTier0Push = isTier0;
         s.fd = fd;
         s.uid = uid;
         s.cachedEpoch = ctx_->policyEpoch();
@@ -508,7 +529,7 @@ void TcpProxy::handlePacket(
         s.serverNextSeq = issCounter_;
         issCounter_ += 64001u;
         s.clientWindowEnd = s.serverNextSeq + (parsed.tcpWindow > 0 ? parsed.tcpWindow : 16384u);
-        if (domainHint[0] != '\0') {
+        if (hasHint) {
             copyCStr(s.domain, sizeof(s.domain), domainHint, std::strlen(domainHint));
         }
 
@@ -533,7 +554,8 @@ void TcpProxy::handlePacket(
             if (parsed.dstPort != 443) {
                 ctx_->recordEvent(nowMs, uid, s.clientPort, s.dstPort, PROTO_TCP,
                                   ACTION_ALLOWED, CAT_NONE, evtFlags,
-                                  static_cast<uint32_t>(rawLen), s.dstIp, s.isIpv6, s.domain);
+                                  static_cast<uint32_t>(rawLen), s.dstIp, s.isIpv6, s.domain,
+                                  hasHint ? &dec : nullptr, appReason != REASON_ALLOWED_NORMAL ? appReason : dec.reasonCode);
             }
         }
         return;
@@ -565,15 +587,17 @@ void TcpProxy::handlePacket(
         return;
     }
 
-    // Policy decision cached per flow, only re-evaluated when policyEpoch changes!
+    // Re-evaluate only on policyEpoch change; respects Tier-0 push, drain transfers, calls, and media!
+    uint8_t appReason = REASON_ALLOWED_NORMAL;
     if (s.cachedEpoch != ctx_->policyEpoch()) {
-        s.cachedAction = ctx_->evaluateAppPolicy(s.uid);
+        s.cachedAction = ctx_->evaluateAppPolicy(s.uid, s.isTier0Push, s.isDrainTransfer, &appReason);
         s.cachedEpoch = ctx_->policyEpoch();
     }
     if (s.cachedAction != ACTION_ALLOWED) {
         ctx_->recordEvent(nowMs, s.uid, s.clientPort, s.dstPort, PROTO_TCP,
                           s.cachedAction, CAT_NONE, buildTcpEvtFlags(*ctx_, s.isIpv6),
-                          static_cast<uint32_t>(rawLen), s.dstIp, s.isIpv6, s.domain);
+                          static_cast<uint32_t>(rawLen), s.dstIp, s.isIpv6, s.domain,
+                          nullptr, appReason);
         closeSession(existingIdx, true);
         return;
     }
@@ -680,7 +704,11 @@ void TcpProxy::handleSocketEvent(size_t slotIdx, uint32_t events, uint64_t nowMs
                 if (pktLen > 0) {
                     ctx_->writeTun(txBuf_, pktLen);
                     s.serverNextSeq += static_cast<uint32_t>(n);
-                    ctx_->addAllowedBytes(static_cast<uint64_t>(n));
+                    s.totalBytesTransferred += static_cast<uint64_t>(n);
+                    if (s.openedScreenOn && s.totalBytesTransferred > kDrainTransferThresholdBytes) {
+                        s.isDrainTransfer = true;
+                    }
+                    ctx_->addAllowedBytes(s.uid, static_cast<uint64_t>(n), false, s.isDrainTransfer);
                 }
             } else if (n == 0) {
                 s.serverFinSent = true;

@@ -1,0 +1,319 @@
+# Tier 0 Critical Allow — Absolute Anti-Breakage Override (beats all blocklists)
+# Optional tab-separated tag: push | ocsp
+
+# Push & Real-Time Delivery (FCM / Google Push / Apple / OEM Push / Messaging Core)
+mtalk.google.com	push
+alt1-mtalk.google.com	push
+alt2-mtalk.google.com	push
+alt3-mtalk.google.com	push
+alt4-mtalk.google.com	push
+alt5-mtalk.google.com	push
+alt6-mtalk.google.com	push
+alt7-mtalk.google.com	push
+alt8-mtalk.google.com	push
+alt9-mtalk.google.com	push
+mtalk4.google.com	push
+mtalk-staging.google.com	push
+mtalk-dev.google.com	push
+fcm.googleapis.com	push
+fcmregistrations.googleapis.com	push
+firebaseinstallations.googleapis.com	push
+android.apis.google.com	push
+gcm-http.googleapis.com	push
+device-provisioning.googleapis.com	push
+push.apple.com	push
+courier.push.apple.com	push
+api.push.apple.com	push
+api.sandbox.push.apple.com	push
+g.whatsapp.net	push
+c.whatsapp.net	push
+dit.whatsapp.net	push
+chat.cdn.whatsapp.net	push
+mmg.whatsapp.net	push
+media.whatsapp.net	push
+web.whatsapp.com	push
+v.whatsapp.net	push
+pps.whatsapp.net	push
+static.whatsapp.net	push
+telegram.org	push
+api.telegram.org	push
+core.telegram.org	push
+venus.web.telegram.org	push
+pluto.web.telegram.org	push
+aurora.web.telegram.org	push
+vesta.web.telegram.org	push
+flora.web.telegram.org	push
+t.me	push
+signal.org	push
+chat.signal.org	push
+storage.signal.org	push
+cdn.signal.org	push
+cdn2.signal.org	push
+sfu.voip.signal.org	push
+updates.signal.org	push
+textsecure-service.whispersystems.org	push
+push.services.mozilla.com	push
+updates.push.services.mozilla.com	push
+notify.windows.com	push
+wns.windows.com	push
+client.wns.windows.com	push
+push.samsungosp.com	push
+osp.samsungapps.com	push
+api.onesignal.com	push
+onesignal.com	push
+
+# OS Health, Time, Captive Portals, Play Integrity & Licensing
+connectivitycheck.gstatic.com
+connectivitycheck.android.com
+clients3.google.com
+clients4.google.com
+clients1.google.com
+clients2.google.com
+captive.apple.com
+www.apple.com
+detectportal.firefox.com
+www.msftconnecttest.com
+www.msftncsi.com
+dns.msftncsi.com
+networkcheck.kde.org
+nmcheck.gnome.org
+time.android.com
+time.google.com
+time.apple.com
+time.windows.com
+time.cloudflare.com
+pool.ntp.org
+in.pool.ntp.org
+asia.pool.ntp.org
+android.pool.ntp.org
+ntp.ubuntu.com
+playintegrity.googleapis.com
+play.googleapis.com
+android-safebrowsing.google.com
+safebrowsing.googleapis.com
+www.googleapis.com
+oauth2.googleapis.com
+openidconnect.googleapis.com
+checkappexec.googleapis.com
+licensing.googleapis.com
+inappbilling.googleapis.com
+update.googleapis.com
+redirector.gvt1.com
+edgedl.me.gvt1.com
+dl.google.com
+dl-ssl.google.com
+android.clients.google.com
+checkin.gstatic.com
+fonts.googleapis.com
+fonts.gstatic.com
+ssl.gstatic.com
+www.gstatic.com
+csi.gstatic.com
+
+# VoWiFi / IMS / ePDG Carrier Calling
+pub.3gppnetwork.org
+ims.mnc001.mcc001.3gppnetwork.org
+jio.com
+epdg.epc.mnc840.mcc405.pub.3gppnetwork.org
+epdg.epc.mnc861.mcc405.pub.3gppnetwork.org
+epdg.epc.mnc862.mcc405.pub.3gppnetwork.org
+epdg.epc.mnc863.mcc405.pub.3gppnetwork.org
+epdg.epc.mnc864.mcc405.pub.3gppnetwork.org
+epdg.epc.mnc865.mcc405.pub.3gppnetwork.org
+epdg.epc.mnc866.mcc405.pub.3gppnetwork.org
+epdg.epc.mnc867.mcc405.pub.3gppnetwork.org
+epdg.epc.mnc868.mcc405.pub.3gppnetwork.org
+epdg.epc.mnc869.mcc405.pub.3gppnetwork.org
+epdg.epc.mnc870.mcc405.pub.3gppnetwork.org
+epdg.epc.mnc871.mcc405.pub.3gppnetwork.org
+epdg.epc.mnc872.mcc405.pub.3gppnetwork.org
+epdg.epc.mnc874.mcc405.pub.3gppnetwork.org
+epdg.epc.mnc045.mcc404.pub.3gppnetwork.org
+epdg.epc.mnc049.mcc404.pub.3gppnetwork.org
+epdg.epc.mnc090.mcc404.pub.3gppnetwork.org
+epdg.epc.mnc092.mcc404.pub.3gppnetwork.org
+epdg.epc.mnc093.mcc404.pub.3gppnetwork.org
+epdg.epc.mnc094.mcc404.pub.3gppnetwork.org
+epdg.epc.mnc095.mcc404.pub.3gppnetwork.org
+epdg.epc.mnc096.mcc404.pub.3gppnetwork.org
+epdg.epc.mnc097.mcc404.pub.3gppnetwork.org
+epdg.epc.mnc098.mcc404.pub.3gppnetwork.org
+epdg.epc.mnc020.mcc404.pub.3gppnetwork.org
+epdg.epc.mnc011.mcc404.pub.3gppnetwork.org
+
+# Auth / OAuth / SSO / Passkeys
+accounts.google.com
+myaccount.google.com
+apis.google.com
+login.microsoftonline.com
+login.live.com
+login.windows.net
+account.microsoft.com
+appleid.apple.com
+idmsa.apple.com
+gsa.apple.com
+auth.firebase.com
+identitytoolkit.googleapis.com
+securetoken.googleapis.com
+accounts.spotify.com
+github.com
+api.github.com
+auth0.com
+okta.com
+login.yahoo.com
+account.samsung.com
+account.xiaomi.com
+
+# CAPTCHA / Bot Verification (blocking these breaks logins & checkouts!)
+challenges.cloudflare.com
+turnstile.cloudflare.com
+hcaptcha.com
+js.hcaptcha.com
+api.hcaptcha.com
+api2.hcaptcha.com
+newassets.hcaptcha.com
+assets.hcaptcha.com
+recaptcha.net
+www.recaptcha.net
+www.google.com
+arkoselabs.com
+client-api.arkoselabs.com
+
+# Payment Rails — Global & India (UPI / NPCI / Gateways / 3DS ACS)
+npci.org.in
+upi.npci.org.in
+bhimupi.org.in
+razorpay.com
+api.razorpay.com
+checkout.razorpay.com
+cdn.razorpay.com
+lumberjack-metrics.razorpay.com
+payu.in
+secure.payu.in
+api.payu.in
+info.payu.in
+payubiz.in
+cashfree.com
+api.cashfree.com
+sdk.cashfree.com
+payments.cashfree.com
+billdesk.com
+pgi.billdesk.com
+pay.billdesk.com
+ccavenue.com
+secure.ccavenue.com
+juspay.in
+api.juspay.in
+sandbox.juspay.in
+assets.juspay.in
+api.phonepe.com
+mercury.phonepe.com
+mercury-t2.phonepe.com
+payments.phonepe.com
+secure.phonepe.com
+upi.phonepe.com
+tez.google.com
+pay.google.com
+payments.google.com
+securegw.paytm.in
+securegw-stage.paytm.in
+accounts.paytm.com
+trust.paytm.in
+upi.paytm.in
+api.stripe.com
+js.stripe.com
+checkout.stripe.com
+m.stripe.network
+q.stripe.com
+paypal.com
+api.paypal.com
+www.paypalobjects.com
+braintreegateway.com
+adyen.com
+checkoutshopper-live.adyen.com
+visa.com
+verifiedbyvisa.com
+cardinalcommerce.com
+centinelapi.cardinalcommerce.com
+mastercard.com
+securecode.mastercard.com
+rupay.co.in
+hdfcbank.com
+netbanking.hdfcbank.com
+icicibank.com
+infinity.icicibank.com
+onlinesbi.sbi
+sbi.co.in
+axisbank.com
+kotak.com
+yesbank.in
+indusind.com
+pnbindia.in
+bankofbaroda.in
+canarabank.com
+unionbankofindia.co.in
+idfcfirstbank.com
+federalbank.co.in
+cred.club
+api.cred.club
+zerodha.com
+kite.zerodha.com
+groww.in
+upstox.com
+digilocker.gov.in
+uidai.gov.in
+incometax.gov.in
+parivahan.gov.in
+
+# Certificate Revocation (OCSP / CRL — blocking causes mysterious TLS stalls!)
+ocsp.pki.goog	ocsp
+crl.pki.goog	ocsp
+c.pki.goog	ocsp
+i.pki.goog	ocsp
+ocsp.digicert.com	ocsp
+crl3.digicert.com	ocsp
+crl4.digicert.com	ocsp
+cacerts.digicert.com	ocsp
+ocsp.sectigo.com	ocsp
+crl.sectigo.com	ocsp
+crt.sectigo.com	ocsp
+ocsp.comodoca.com	ocsp
+crl.comodoca.com	ocsp
+ocsp.godaddy.com	ocsp
+crl.godaddy.com	ocsp
+certs.godaddy.com	ocsp
+ocsp.globalsign.com	ocsp
+ocsp2.globalsign.com	ocsp
+crl.globalsign.com	ocsp
+secure.globalsign.com	ocsp
+ocsp.entrust.net	ocsp
+crl.entrust.net	ocsp
+aia.entrust.net	ocsp
+ocsp.apple.com	ocsp
+ocsp2.apple.com	ocsp
+crl.apple.com	ocsp
+certs.apple.com	ocsp
+ocsp.msocsp.com	ocsp
+mscrl.microsoft.com	ocsp
+crl.microsoft.com	ocsp
+oneocsp.microsoft.com	ocsp
+r3.o.lencr.org	ocsp
+r10.o.lencr.org	ocsp
+r11.o.lencr.org	ocsp
+e5.o.lencr.org	ocsp
+e6.o.lencr.org	ocsp
+x1.c.lencr.org	ocsp
+x2.c.lencr.org	ocsp
+status.geotrust.com	ocsp
+status.thawte.com	ocsp
+status.rapidssl.com	ocsp
+ocsp.sca1b.amazontrust.com	ocsp
+ocsp.rootca1.amazontrust.com	ocsp
+crl.rootca1.amazontrust.com	ocsp
+ocsp.rootg2.amazontrust.com	ocsp
+ocsp.usertrust.com	ocsp
+crl.usertrust.com	ocsp
+ocsp.starfieldtech.com	ocsp
+ocsp.identrust.com	ocsp
+ocsp.buypass.com	ocsp
+ocsp.ssl.com	ocsp

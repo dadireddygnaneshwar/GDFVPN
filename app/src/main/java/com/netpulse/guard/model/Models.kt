@@ -16,6 +16,13 @@ enum class FirewallMode(val code: Int, val label: String) {
     }
 }
 
+enum class AppSmartProfile(val label: String, val shortLabel: String) {
+    SMART_BALANCED("Smart Balanced", "Smart"),
+    TRANSPARENT("Transparent (Banking)", "Pass"),
+    STRICT_PRIVACY("Strict Privacy", "Strict"),
+    OFFLINE_JAIL("Offline Jail", "Jail")
+}
+
 enum class DnsBlockMode(val code: Int, val label: String) {
     ZERO_IP(0, "0.0.0.0 / ::"),
     NXDOMAIN(1, "NXDOMAIN");
@@ -59,7 +66,9 @@ data class AppRuleFlags(
     val blockScreenOff: Boolean = false,
     val sleepExempt: Boolean = false,
     val bypassVpn: Boolean = false,
-    val observeMode: Boolean = false
+    val observeMode: Boolean = false,
+    val strictProfile: Boolean = false,
+    val offlineJail: Boolean = false
 ) {
     fun toBitmask(): Byte {
         var m = 0
@@ -69,10 +78,38 @@ data class AppRuleFlags(
         if (sleepExempt) m = m or RULE_SLEEP_EXEMPT
         if (bypassVpn) m = m or RULE_BYPASS_APP
         if (observeMode) m = m or RULE_OBSERVE_MODE
+        if (strictProfile) m = m or RULE_STRICT_PROFILE
+        if (offlineJail) m = m or RULE_OFFLINE_JAIL
         return m.toByte()
     }
 
-    val hasAnyBlock: Boolean get() = blockWifi || blockCellular || blockScreenOff
+    val smartProfile: AppSmartProfile
+        get() = when {
+            offlineJail -> AppSmartProfile.OFFLINE_JAIL
+            bypassVpn -> AppSmartProfile.TRANSPARENT
+            strictProfile -> AppSmartProfile.STRICT_PRIVACY
+            else -> AppSmartProfile.SMART_BALANCED
+        }
+
+    fun withProfile(profile: AppSmartProfile): AppRuleFlags = when (profile) {
+        AppSmartProfile.TRANSPARENT -> copy(
+            bypassVpn = true, offlineJail = false, strictProfile = false,
+            blockWifi = false, blockCellular = false, blockScreenOff = false
+        )
+        AppSmartProfile.SMART_BALANCED -> copy(
+            bypassVpn = false, offlineJail = false, strictProfile = false
+        )
+        AppSmartProfile.STRICT_PRIVACY -> copy(
+            bypassVpn = false, offlineJail = false, strictProfile = true,
+            blockScreenOff = true
+        )
+        AppSmartProfile.OFFLINE_JAIL -> copy(
+            bypassVpn = false, offlineJail = true, strictProfile = false,
+            blockWifi = true, blockCellular = true, blockScreenOff = true
+        )
+    }
+
+    val hasAnyBlock: Boolean get() = offlineJail || blockWifi || blockCellular || blockScreenOff
 
     companion object {
         const val RULE_BLOCK_WIFI = 1 shl 0
@@ -81,6 +118,8 @@ data class AppRuleFlags(
         const val RULE_SLEEP_EXEMPT = 1 shl 3
         const val RULE_BYPASS_APP = 1 shl 4
         const val RULE_OBSERVE_MODE = 1 shl 5
+        const val RULE_STRICT_PROFILE = 1 shl 6
+        const val RULE_OFFLINE_JAIL = 1 shl 7
 
         fun fromBitmask(mask: Int): AppRuleFlags = AppRuleFlags(
             blockWifi = (mask and RULE_BLOCK_WIFI) != 0,
@@ -88,7 +127,9 @@ data class AppRuleFlags(
             blockScreenOff = (mask and RULE_BLOCK_SCREEN_OFF) != 0,
             sleepExempt = (mask and RULE_SLEEP_EXEMPT) != 0,
             bypassVpn = (mask and RULE_BYPASS_APP) != 0,
-            observeMode = (mask and RULE_OBSERVE_MODE) != 0
+            observeMode = (mask and RULE_OBSERVE_MODE) != 0,
+            strictProfile = (mask and RULE_STRICT_PROFILE) != 0,
+            offlineJail = (mask and RULE_OFFLINE_JAIL) != 0
         )
     }
 }
@@ -97,13 +138,44 @@ data class AppInfo(
     val uid: Int,
     val packageName: String,
     val label: String,
-    val isSystem: Boolean
+    val isSystem: Boolean,
+    val entityId: Int = 0,
+    val entityName: String = "",
+    val isCriticalAutoProtected: Boolean = false,
+    val isCloudBackup: Boolean = false,
+    val isMediaOrComms: Boolean = false
 )
 
 data class AppDomainRule(
     val uid: Int,
     val domain: String,
-    val isAllow: Boolean
+    val isAllow: Boolean,
+    val isSelfHealed: Boolean = false
+)
+
+data class ScopedRepairEntry(
+    val packageName: String,
+    val uid: Int,
+    val domain: String,
+    val reason: String,
+    val timestampMs: Long
+)
+
+data class FalsePositiveSuggestion(
+    val domain: String,
+    val appCount: Int,
+    val packages: List<String>
+)
+
+data class BreakageAlertItem(
+    val timestampMs: Long,
+    val uid: Int,
+    val packageName: String,
+    val appName: String,
+    val domain: String,
+    val kind: Int, // 1=RETRY_STORM, 2=ZERO_PAYLOAD_STALL, 3=HIGH_UPLOAD, 4=STEALTH_BEACON
+    val reasonCode: Int,
+    val metric: Long
 )
 
 data class BreakGlassEntry(
@@ -127,7 +199,16 @@ data class RadarEvent(
     val action: Int,
     val category: Int,
     val flags: Int,
-    val bytes: Long
+    val bytes: Long,
+    val reasonCode: Int = 0,
+    val anomalyFlags: Int = 0,
+    val dgaScore: Int = 0,
+    val tier: Int = 255,
+    val callerEntityId: Int = 0,
+    val domainEntityId: Int = 0,
+    val asnOrgIdx: Int = 0,
+    val asnLabel: String = "",
+    val beaconPeriodSec: Int = 0
 ) {
     val isBlocked: Boolean get() = action != 0
     val isScreenOff: Boolean get() = (flags and 1) != 0
@@ -137,6 +218,14 @@ data class RadarEvent(
     val isSni: Boolean get() = (flags and 16) != 0
     val isCnameBlock: Boolean get() = (flags and 32) != 0
     val isObserve: Boolean get() = (flags and 64) != 0
+    val isSuspectDga: Boolean get() = (anomalyFlags and 1) != 0
+    val isStealthBeacon: Boolean get() = (anomalyFlags and 2) != 0
+    val isHighUpload: Boolean get() = (anomalyFlags and 4) != 0
+    val isFirstParty: Boolean get() = (anomalyFlags and 8) != 0
+    val isThirdParty: Boolean get() = (anomalyFlags and 16) != 0
+    val isSelfHealed: Boolean get() = (anomalyFlags and 32) != 0
+    val isDrainTransfer: Boolean get() = (anomalyFlags and 64) != 0
+    val isOsPush: Boolean get() = (anomalyFlags and 128) != 0
     val displayHost: String get() = domain.ifEmpty { dstIp }
     val protocolLabel: String
         get() = when (protocol) {
@@ -158,7 +247,8 @@ data class GhostPingSummary(
     val ghostScore: Int = 0,
     val isLikelyOsPush: Boolean = false,
     val lastFgAgoMin: Long? = null,
-    val topCategory: Int = 0
+    val topCategory: Int = 0,
+    val beaconPeriodSec: Int = 0
 )
 
 data class ObserveDomainItem(
@@ -202,9 +292,15 @@ data class ShieldCounts(
     val oem: Int = 0,
     val social: Int = 0,
     val malware: Int = 0,
-    val imported: Int = 0
+    val imported: Int = 0,
+    val tier0: Int = 0,
+    val tier1: Int = 0,
+    val tier2: Int = 0,
+    val tier3: Int = 0,
+    val cdnSkip: Int = 0,
+    val asnRanges: Int = 0
 ) {
-    val total: Int get() = ads + trackers + oem + social + malware + imported
+    val total: Int get() = if (tier0 + tier1 + tier2 + tier3 > 0) tier0 + tier1 + tier2 + tier3 + imported else ads + trackers + oem + social + malware + imported
 }
 
 data class EngineStatsSnapshot(
@@ -220,7 +316,11 @@ data class EngineStatsSnapshot(
     val dnsBlocked: Long = 0,
     val sniBlocked: Long = 0,
     val activeTcp: Long = 0,
-    val activeUdp: Long = 0
+    val activeUdp: Long = 0,
+    val firstPartyAllowed: Long = 0,
+    val tier0Allowed: Long = 0,
+    val dgaFlagged: Long = 0,
+    val beaconsDetected: Long = 0
 )
 
 data class FirewallSettings(
@@ -229,7 +329,7 @@ data class FirewallSettings(
     val suppressIpv6Aaaa: Boolean = false, // True dual-stack 5G by default!
     val strictDnsGuard: Boolean = false,
     val dnsBlockMode: DnsBlockMode = DnsBlockMode.ZERO_IP,
-    val shieldMask: Int = 0x1F, // Ads + Analytics + OEM + Malware/Crypto + Social
+    val shieldMask: Int = 0x1F,
     val upstreamDnsMode: UpstreamDnsMode = UpstreamDnsMode.SYSTEM,
     val customUpstreamDns: String = "9.9.9.9",
     val sleepShieldEnabled: Boolean = false,
@@ -249,6 +349,7 @@ enum class AppsFilter(val label: String) {
     USER("User Apps"),
     SYSTEM("System Apps"),
     BLOCKED("Blocked"),
+    CRITICAL("Critical"),
     OBSERVING("Observing"),
-    CHATTIEST("Chattiest in Background")
+    CHATTIEST("Chattiest")
 }

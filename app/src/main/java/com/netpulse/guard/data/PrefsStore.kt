@@ -7,8 +7,10 @@ import com.netpulse.guard.model.AppDomainRule
 import com.netpulse.guard.model.AppRuleFlags
 import com.netpulse.guard.model.BreakGlassEntry
 import com.netpulse.guard.model.DnsBlockMode
+import com.netpulse.guard.model.FalsePositiveSuggestion
 import com.netpulse.guard.model.FirewallMode
 import com.netpulse.guard.model.FirewallSettings
+import com.netpulse.guard.model.ScopedRepairEntry
 import com.netpulse.guard.model.UpstreamDnsMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,6 +35,12 @@ class PrefsStore(context: Context) {
     private val _appDomainRules = MutableStateFlow(readAppDomainRules())
     val appDomainRules: StateFlow<List<AppDomainRule>> = _appDomainRules.asStateFlow()
 
+    private val _scopedRepairs = MutableStateFlow(readScopedRepairs())
+    val scopedRepairs: StateFlow<List<ScopedRepairEntry>> = _scopedRepairs.asStateFlow()
+
+    private val _falsePositiveSuggestions = MutableStateFlow<List<FalsePositiveSuggestion>>(emptyList())
+    val falsePositiveSuggestions: StateFlow<List<FalsePositiveSuggestion>> = _falsePositiveSuggestions.asStateFlow()
+
     private val _importedListNames = MutableStateFlow(readStringSet(KEY_IMPORTED_LISTS))
     val importedListNames: StateFlow<Set<String>> = _importedListNames.asStateFlow()
 
@@ -42,9 +50,17 @@ class PrefsStore(context: Context) {
     private val _observeStartTimes = MutableStateFlow(readObserveStarts())
     val observeStartTimes: StateFlow<Map<Int, Long>> = _observeStartTimes.asStateFlow()
 
+    init {
+        recomputeFalsePositiveSuggestions()
+    }
+
     var wasFirewallEnabled: Boolean
         get() = prefs.getBoolean(KEY_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_ENABLED, value).apply()
+
+    var autoProtectInitialized: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_PROTECT_INIT, false)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_PROTECT_INIT, value).apply()
 
     private fun readSettings(): FirewallSettings {
         val dnsModeName = prefs.getString(KEY_UPSTREAM_MODE, UpstreamDnsMode.SYSTEM.name)
@@ -114,6 +130,8 @@ class PrefsStore(context: Context) {
             setObserveStartTime(uid, null)
         }
     }
+
+    fun hasExplicitAppRule(uid: Int): Boolean = _appRules.value.containsKey(uid)
 
     private fun readObserveStarts(): Map<Int, Long> {
         val raw = prefs.getString(KEY_OBSERVE_STARTS, "") ?: ""
@@ -195,6 +213,7 @@ class PrefsStore(context: Context) {
         _globalAllowlist.value = allow
         _globalBlocklist.value = block
         prefs.edit().putStringSet(KEY_ALLOWLIST, allow).putStringSet(KEY_BLOCKLIST, block).apply()
+        recomputeFalsePositiveSuggestions()
     }
 
     fun removeGlobalAllow(domain: String) {
@@ -224,19 +243,20 @@ class PrefsStore(context: Context) {
         val out = mutableListOf<AppDomainRule>()
         for (line in raw.split('\n')) {
             val parts = line.split('|')
-            if (parts.size != 3) continue
+            if (parts.size < 3) continue
             val uid = parts[0].toIntOrNull() ?: continue
             val isAllow = parts[1] == "1"
             val dom = HostsParser.normalizeDomain(parts[2]) ?: continue
-            out.add(AppDomainRule(uid, dom, isAllow))
+            val isSelfHealed = parts.getOrNull(3) == "1"
+            out.add(AppDomainRule(uid, dom, isAllow, isSelfHealed))
         }
         return out
     }
 
-    fun setAppDomainRule(uid: Int, domain: String, isAllow: Boolean) {
+    fun setAppDomainRule(uid: Int, domain: String, isAllow: Boolean, isSelfHealed: Boolean = false) {
         val norm = HostsParser.normalizeDomain(domain) ?: return
         val next = _appDomainRules.value.filterNot { it.uid == uid && it.domain == norm }.toMutableList()
-        next.add(AppDomainRule(uid, norm, isAllow))
+        next.add(AppDomainRule(uid, norm, isAllow, isSelfHealed))
         _appDomainRules.value = next
         persistAppDomainRules(next)
     }
@@ -248,8 +268,67 @@ class PrefsStore(context: Context) {
     }
 
     private fun persistAppDomainRules(rules: List<AppDomainRule>) {
-        val raw = rules.joinToString("\n") { "${it.uid}|${if (it.isAllow) "1" else "0"}|${it.domain}" }
+        val raw = rules.joinToString("\n") {
+            "${it.uid}|${if (it.isAllow) "1" else "0"}|${it.domain}|${if (it.isSelfHealed) "1" else "0"}"
+        }
         prefs.edit().putString(KEY_APP_DOMAIN_RULES, raw).apply()
+    }
+
+    // Local self-learning scoped exception ledger (never globalizes automatically)
+    private fun readScopedRepairs(): List<ScopedRepairEntry> {
+        val raw = prefs.getString(KEY_SCOPED_REPAIRS, "") ?: ""
+        if (raw.isEmpty()) return emptyList()
+        val out = mutableListOf<ScopedRepairEntry>()
+        for (line in raw.split('\n')) {
+            val p = line.split('|')
+            if (p.size != 5) continue
+            val uid = p[1].toIntOrNull() ?: continue
+            val ts = p[4].toLongOrNull() ?: continue
+            out.add(ScopedRepairEntry(p[0], uid, p[2], p[3], ts))
+        }
+        return out
+    }
+
+    fun recordScopedRepair(packageName: String, uid: Int, domain: String, reason: String) {
+        val norm = HostsParser.normalizeDomain(domain) ?: return
+        val safePkg = packageName.replace('|', '_').ifEmpty { "uid:$uid" }
+        val safeReason = reason.replace('|', ' ')
+        val next = _scopedRepairs.value
+            .filterNot { it.packageName == safePkg && it.domain == norm }
+            .toMutableList()
+        next.add(ScopedRepairEntry(safePkg, uid, norm, safeReason, System.currentTimeMillis()))
+        val trimmed = if (next.size > 300) next.takeLast(300) else next
+        _scopedRepairs.value = trimmed
+        val encoded = trimmed.joinToString("\n") {
+            "${it.packageName}|${it.uid}|${it.domain}|${it.reason}|${it.timestampMs}"
+        }
+        prefs.edit().putString(KEY_SCOPED_REPAIRS, encoded).apply()
+        recomputeFalsePositiveSuggestions()
+    }
+
+    fun dismissFalsePositiveSuggestion(domain: String) {
+        val dismissed = readStringSet(KEY_DISMISSED_FP).toMutableSet().apply { add(domain) }
+        prefs.edit().putStringSet(KEY_DISMISSED_FP, dismissed).apply()
+        recomputeFalsePositiveSuggestions()
+    }
+
+    fun promoteFalsePositiveToGlobalAllow(domain: String) {
+        addGlobalAllow(domain)
+        dismissFalsePositiveSuggestion(domain)
+    }
+
+    private fun recomputeFalsePositiveSuggestions() {
+        val allow = _globalAllowlist.value
+        val dismissed = readStringSet(KEY_DISMISSED_FP)
+        val byDomain = _scopedRepairs.value
+            .groupBy { it.domain }
+            .mapNotNull { (dom, entries) ->
+                if (dom in allow || dom in dismissed) return@mapNotNull null
+                val pkgs = entries.map { it.packageName }.distinct()
+                if (pkgs.size >= 3) FalsePositiveSuggestion(dom, pkgs.size, pkgs) else null
+            }
+            .sortedByDescending { it.appCount }
+        _falsePositiveSuggestions.value = byDomain
     }
 
     fun addImportedListName(name: String) {
@@ -268,6 +347,7 @@ class PrefsStore(context: Context) {
         val s = _settings.value
         val sb = StringBuilder(1024)
         sb.append("{\n")
+        sb.append("  \"version\": \"2.0.0\",\n")
         sb.append("  \"engineMode\": \"${s.engineMode.name}\",\n")
         sb.append("  \"blockQuic\": ${s.blockQuic},\n")
         sb.append("  \"suppressIpv6Aaaa\": ${s.suppressIpv6Aaaa},\n")
@@ -289,7 +369,12 @@ class PrefsStore(context: Context) {
         sb.append("},\n")
         sb.append("  \"appDomainRules\": [")
         sb.append(_appDomainRules.value.joinToString(",") {
-            "{\"uid\":${it.uid},\"domain\":\"${jsonEsc(it.domain)}\",\"allow\":${it.isAllow}}"
+            "{\"uid\":${it.uid},\"domain\":\"${jsonEsc(it.domain)}\",\"allow\":${it.isAllow},\"selfHealed\":${it.isSelfHealed}}"
+        })
+        sb.append("],\n")
+        sb.append("  \"scopedRepairs\": [")
+        sb.append(_scopedRepairs.value.joinToString(",") {
+            "{\"pkg\":\"${jsonEsc(it.packageName)}\",\"uid\":${it.uid},\"domain\":\"${jsonEsc(it.domain)}\",\"reason\":\"${jsonEsc(it.reason)}\",\"ts\":${it.timestampMs}}"
         })
         sb.append("]\n}\n")
         return sb.toString()
@@ -298,6 +383,7 @@ class PrefsStore(context: Context) {
     companion object {
         private const val PREFS_NAME = "netpulse_prefs"
         private const val KEY_ENABLED = "fw_enabled"
+        private const val KEY_AUTO_PROTECT_INIT = "auto_protect_init_v2"
         private const val KEY_ENGINE_MODE = "engine_mode"
         private const val KEY_BLOCK_QUIC = "block_quic"
         private const val KEY_SUPPRESS_AAAA = "suppress_ipv6_aaaa"
@@ -316,6 +402,8 @@ class PrefsStore(context: Context) {
         private const val KEY_ALLOWLIST = "global_allow"
         private const val KEY_BLOCKLIST = "global_block"
         private const val KEY_APP_DOMAIN_RULES = "app_domain_rules"
+        private const val KEY_SCOPED_REPAIRS = "scoped_repairs"
+        private const val KEY_DISMISSED_FP = "dismissed_fp_suggestions"
         private const val KEY_IMPORTED_LISTS = "imported_lists"
 
         fun jsonEsc(s: String): String = buildString(s.length) {

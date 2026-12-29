@@ -8,14 +8,12 @@ import com.netpulse.guard.model.ShieldCounts
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.util.zip.GZIPInputStream
 
 class BlocklistRepository(
     private val context: Context,
-    private val prefs: PrefsStore
+    private val prefs: PrefsStore,
+    private val appInfos: AppInfoRepository
 ) {
     private val listsDir = File(context.filesDir, "lists").apply { mkdirs() }
 
@@ -25,63 +23,12 @@ class BlocklistRepository(
     @Synchronized
     fun loadIntoNativeEngine(): Int {
         if (!NativeEngine.ensureLoaded()) return 0
+        // Zero-copy POSIX mmap of rules_tiered.bin, entity_graph.bin, asn_ip.bin
+        val mapped = NativeEngine.ensureBrainMapped(context)
         prefs.purgeExpiredBreakGlass()
         NativeEngine.nativeResetStagingRules()
 
-        var adsCount = 0
-        var trackersCount = 0
-        var oemCount = 0
-        var socialCount = 0
-        var malwareCount = 0
         var importedCount = 0
-
-        runCatching {
-            val adsOut = ByteArrayOutputStream(512 * 1024)
-            val trkOut = ByteArrayOutputStream(64 * 1024)
-            val oemOut = ByteArrayOutputStream(16 * 1024)
-            val socOut = ByteArrayOutputStream(16 * 1024)
-            val malOut = ByteArrayOutputStream(256 * 1024)
-            var currentOut: ByteArrayOutputStream? = null
-
-            val raw = runCatching { context.assets.open(DEFAULT_ASSET) }
-                .getOrElse { context.assets.open(DEFAULT_ASSET_UNPACKED) }
-            BufferedInputStream(raw, 16384).use { bis ->
-                bis.mark(2)
-                val b0 = bis.read()
-                val b1 = bis.read()
-                bis.reset()
-                val textStream = if (b0 == 0x1F && b1 == 0x8B) {
-                    GZIPInputStream(bis, 16384)
-                } else {
-                    bis
-                }
-                textStream.bufferedReader(Charsets.US_ASCII).useLines { lines ->
-                    for (line in lines) {
-                        when {
-                            line.isEmpty() || line[0] == '#' -> continue
-                            line == "[ads]" -> currentOut = adsOut
-                            line == "[trackers]" -> currentOut = trkOut
-                            line == "[oem]" -> currentOut = oemOut
-                            line == "[social]" -> currentOut = socOut
-                            line == "[malware]" -> currentOut = malOut
-                            else -> {
-                                currentOut?.let { out ->
-                                    out.write(line.toByteArray(Charsets.US_ASCII))
-                                    out.write('\n'.code)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (adsOut.size() > 0) adsCount = NativeEngine.nativeAddBlocklistTextBytes(adsOut.toByteArray(), NativeEngine.CAT_ADS)
-            if (trkOut.size() > 0) trackersCount = NativeEngine.nativeAddBlocklistTextBytes(trkOut.toByteArray(), NativeEngine.CAT_TRACKERS)
-            if (oemOut.size() > 0) oemCount = NativeEngine.nativeAddBlocklistTextBytes(oemOut.toByteArray(), NativeEngine.CAT_OEM)
-            if (socOut.size() > 0) socialCount = NativeEngine.nativeAddBlocklistTextBytes(socOut.toByteArray(), NativeEngine.CAT_SOCIAL)
-            if (malOut.size() > 0) malwareCount = NativeEngine.nativeAddBlocklistTextBytes(malOut.toByteArray(), NativeEngine.CAT_MALWARE)
-        }
-
         for (name in prefs.importedListNames.value) {
             val file = File(listsDir, name)
             if (file.isFile && file.length() in 1L..MAX_IMPORT_BYTES) {
@@ -98,18 +45,19 @@ class BlocklistRepository(
             NativeEngine.nativeAddDomains(userAllow.toTypedArray(), NativeEngine.CAT_USER_ALLOW)
         }
 
+        // Per-app manual overrides & permanent scoped self-healed rules
         for (ov in prefs.appDomainRules.value) {
-            NativeEngine.nativeAddAppDomainRule(ov.uid, ov.domain, ov.isAllow)
+            NativeEngine.nativeAddAppDomainRule(ov.uid, ov.domain, ov.isAllow, ov.isSelfHealed)
         }
 
-        // Merge active Break-Glass (10-min temporary allow) entries as temporary allow overrides!
+        // Merge active Break-Glass (10m test fix / 15m app exemption) entries
         val mergedAppRules = prefs.appRules.value.toMutableMap()
         val now = System.currentTimeMillis()
         for (bg in prefs.breakGlass.value) {
             if (bg.expiresAtMs <= now) continue
             if (bg.domain.isNotEmpty()) {
                 if (bg.uid >= 0) {
-                    NativeEngine.nativeAddAppDomainRule(bg.uid, bg.domain, true)
+                    NativeEngine.nativeAddAppDomainRule(bg.uid, bg.domain, true, true)
                 } else {
                     NativeEngine.nativeAddDomains(arrayOf(bg.domain), NativeEngine.CAT_USER_ALLOW)
                 }
@@ -117,6 +65,16 @@ class BlocklistRepository(
                 val cur = mergedAppRules[bg.uid] ?: AppRuleFlags()
                 mergedAppRules[bg.uid] = cur.copy(bypassVpn = true)
             }
+        }
+
+        // Push app metadata (entityId, cloud/media/critical flags, pkgName) for first-party & heuristic matching
+        val installed = appInfos.getInstalledApps()
+        for (info in installed) {
+            var pFlags = 0
+            if (info.isCriticalAutoProtected) pFlags = pFlags or NativeEngine.PKG_FLAG_CRITICAL
+            if (info.isCloudBackup) pFlags = pFlags or NativeEngine.PKG_FLAG_CLOUD_BACKUP
+            if (info.isMediaOrComms) pFlags = pFlags or NativeEngine.PKG_FLAG_MEDIA_COMMS
+            NativeEngine.nativeAddStagingAppMeta(info.uid, info.entityId, pFlags, info.packageName)
         }
 
         if (mergedAppRules.isNotEmpty()) {
@@ -132,14 +90,20 @@ class BlocklistRepository(
         }
 
         val total = NativeEngine.nativeCommitRules()
-        _shieldCounts.value = ShieldCounts(
-            ads = adsCount,
-            trackers = trackersCount,
-            oem = oemCount,
-            social = socialCount,
-            malware = malwareCount,
-            imported = importedCount
-        )
+        val bc = if (mapped) runCatching { NativeEngine.nativeGetBrainCounts() }.getOrNull() else null
+        if (bc != null && bc.size >= 6) {
+            _shieldCounts.value = ShieldCounts(
+                imported = importedCount,
+                tier0 = bc[0],
+                tier1 = bc[1],
+                tier2 = bc[2],
+                tier3 = bc[3],
+                cdnSkip = bc[4],
+                asnRanges = bc[5]
+            )
+        } else {
+            _shieldCounts.value = ShieldCounts(imported = importedCount)
+        }
         return total
     }
 
@@ -176,8 +140,6 @@ class BlocklistRepository(
     }
 
     companion object {
-        private const val DEFAULT_ASSET = "default_blocklist.gz"
-        private const val DEFAULT_ASSET_UNPACKED = "default_blocklist"
         private const val MAX_IMPORT_BYTES = 8L * 1024L * 1024L
     }
 }

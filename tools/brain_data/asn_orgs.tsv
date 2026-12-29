@@ -1,0 +1,82 @@
+# org_id	asn	cat_id (0=Unknown,1=Cloud/CDN,2=BigTech,3=AdNet,4=ISP/Mobile,5=Hosting/VPS,6=Tracker,7=Payments,8=Social,9=Messaging)	name
+0	0	0	Unknown Network
+1	15169	2	Google LLC
+2	32934	8	Meta Platforms
+3	8075	2	Microsoft Corp
+4	16509	1	Amazon AWS / CloudFront
+5	14618	1	Amazon Data Services
+6	714	2	Apple Inc.
+7	13335	1	Cloudflare Inc.
+8	54113	1	Fastly Inc.
+9	20940	1	Akamai Technologies
+10	16625	1	Akamai CDN
+11	138699	8	ByteDance / TikTok
+12	13414	8	X Corp / Twitter
+13	2906	2	Netflix Inc.
+14	62041	9	Telegram Messenger
+15	14413	8	LinkedIn Corp
+16	14061	5	DigitalOcean LLC
+17	24940	5	Hetzner Online
+18	16276	5	OVHcloud SAS
+19	63949	5	Akamai / Linode
+20	20473	5	Vultr / Constant Co
+21	51167	5	Contabo GmbH
+22	12876	5	Scaleway SAS
+23	47583	5	Hostinger Intl
+24	31898	1	Oracle Cloud
+25	45102	1	Alibaba Cloud
+26	45090	1	Tencent Cloud
+27	55836	4	Reliance Jio 5G
+28	24560	4	Bharti Airtel
+29	45609	4	Bharti Airtel Mobile
+30	38266	4	Vodafone Idea
+31	9829	4	BSNL India
+32	24309	4	ACT Fibernet
+33	4755	4	Tata Communications
+34	19281	1	Quad9 DNS
+35	36692	1	Cisco OpenDNS
+36	44788	3	Criteo Ad Network
+37	36236	3	Taboola Ad Network
+38	17012	7	PayPal Holdings
+39	0	0	Private / Local LAN
+40	0	4	Carrier-Grade NAT
+41	15169	1	Google Public DNS
+42	13335	1	Cloudflare DNS
+43	396982	1	Google Cloud
+44	37963	1	Alibaba Hangzhou
+45	132203	1	Tencent Intl
+46	46606	5	Unified Layer / Hosting
+47	36351	5	IBM Cloud / SoftLayer
+48	19551	1	Imperva Incapsula
+49	209242	1	Cloudflare WARP / Edge
+50	60781	5	Leaseweb Netherlands
+51	16591	2	Google Fiber
+52	132892	7	Cloudflare Payments / API
+53	14080	4	Telstra / Global Carrier
+54	9498	4	Bharti Airtel Core
+55	17488	4	Hathway Broadband
+56	45528	4	Tikona / VI Telecom
+57	62014	9	Telegram DC Europe
+58	44907	9	Telegram DC Asia
+59	59930	9	Telegram DC Americas
+60	15169	3	Google Ads / DoubleClick
+61	32934	6	Meta Graph / Telemetry
+62	8403	2	Spotify AB
+63	35368	8	Snap Inc.
+64	139341	1	ACE / ByteDance Edge
+65	197540	5	Netcup VPS
+66	206092	5	Securitas / Unknown VPS
+67	49505	5	Selectel VPS
+68	4134	4	China Telecom
+69	4837	4	China Unicom
+70	4766	4	Korea Telecom
+71	2497	4	IIJ Japan
+72	3356	4	Lumen / Level 3
+73	174	4	Cogent Communications
+74	6939	4	Hurricane Electric
+75	2914	4	NTT Global
+76	1299	4	Arelion / Telia
+77	15412	4	Reliance Globalcom
+78	136907	1	Huawei Cloud
+79	141995	1	Contabo Asia
+80	212238	5	Datacamp / CDN77

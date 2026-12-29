@@ -9,6 +9,9 @@ add_library(
     netpulse_native
     SHARED
     domain_trie.cpp
+    offline_brain.cpp
+    anomaly_engine.cpp
+    breakage_detector.cpp
     dns_parser.cpp
     sni_parser.cpp
     udp_proxy.cpp

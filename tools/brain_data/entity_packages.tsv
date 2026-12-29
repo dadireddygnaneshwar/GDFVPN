@@ -1,0 +1,263 @@
+# package_or_prefix	entity_id	flags (comma: prefix,critical,cloud,media)
+# Meta (1)
+com.whatsapp	1	media
+com.whatsapp.w4b	1	media
+com.instagram.android	1	media
+com.instagram.barcelona	1	media
+com.instagram.lite	1	media
+com.facebook.katana	1	media
+com.facebook.lite	1	media
+com.facebook.orca	1	media
+com.facebook.mlite	1	media
+com.facebook.	1	prefix
+com.meta.	1	prefix
+# Google (2)
+com.google.android.apps.nbu.paisa.user	2	critical
+com.google.android.apps.walletnfcrel	2	critical
+com.google.android.apps.authenticator2	2	critical
+com.google.android.apps.photos	2	cloud
+com.google.android.apps.docs	2	cloud
+com.google.android.youtube	2	media
+com.google.android.apps.youtube.music	2	media
+com.google.android.apps.meetings	2	media
+com.google.android.apps.tachyon	2	media
+com.google.android.dialer	2	critical,media
+com.google.android.gms	2	critical,cloud
+com.google.android.gsf	2	critical
+com.google.android.	2	prefix
+com.android.chrome	2	
+com.android.vending	2	critical
+com.android.phone	2	critical,media
+com.android.mms	2	critical
+com.android.contacts	2	
+com.android.captiveportallogin	2	critical
+# Microsoft (3)
+com.microsoft.azureauthenticator	3	critical
+com.microsoft.skydrive	3	cloud
+com.microsoft.teams	3	media
+com.microsoft.office.	3	prefix
+com.microsoft.	3	prefix
+com.azure.authenticator	3	critical
+# Amazon (4)
+in.amazon.mShop.android.shopping	4	
+com.amazon.mShop.android.shopping	4	
+com.amazon.avod.thirdpartyclient	4	media
+com.amazon.mp3	4	media
+com.amazon.clouddrive.photos	4	cloud
+com.amazon.	4	prefix
+com.audible.application	4	media
+# ByteDance (5)
+com.zhiliaoapp.musically	5	media
+com.ss.android.ugc.trill	5	media
+com.lemon.lvoverseas	5	
+# Apple (6)
+com.apple.android.music	6	media
+com.apple.	6	prefix
+# Samsung (7)
+com.samsung.android.spay	7	critical
+com.samsung.android.scloud	7	cloud
+com.samsung.android.dialer	7	critical,media
+com.samsung.android.	7	prefix
+com.sec.android.	7	prefix
+# Xiaomi (8)
+com.miui.cloudbackup	8	cloud
+com.miui.cloudservice	8	cloud
+com.miui.	8	prefix
+com.xiaomi.	8	prefix
+# OnePlus / OPPO (9)
+net.oneplus.	9	prefix
+com.oneplus.	9	prefix
+com.oppo.	9	prefix
+com.coloros.	9	prefix
+com.heytap.	9	prefix
+# Vivo (10)
+com.vivo.	10	prefix
+com.bbk.	10	prefix
+# Realme (11)
+com.realme.	11	prefix
+# Flipkart (12)
+com.flipkart.android	12	
+com.flipkart.	12	prefix
+# Zomato (13)
+com.application.zomato	13	
+# Swiggy (14)
+in.swiggy.android	14	
+in.swiggy.deliveryapp	14	
+# NPCI / UPI (15)
+in.org.npci.upiapp	15	critical
+com.upi.	15	prefix,critical
+# Razorpay (16)
+com.razorpay.	16	prefix,critical
+# PhonePe (17)
+com.phonepe.app	17	critical
+com.phonepe.	17	prefix,critical
+# Paytm (18)
+net.one97.paytm	18	critical
+com.paytm.	18	prefix,critical
+com.paytmmoney	18	critical
+# PayU / Cashfree / BillDesk / Stripe / PayPal (19..22, 67)
+com.payu.	19	prefix,critical
+com.cashfree.	20	prefix,critical
+com.billdesk.	21	prefix,critical
+com.stripe.	22	prefix,critical
+com.paypal.android.p2pmobile	67	critical
+# Cloudflare (23)
+com.cloudflare.onedotonedotonedotone	23	critical
+# Netflix (26)
+com.netflix.mediaclient	26	media
+# Spotify (27)
+com.spotify.music	27	media
+com.spotify.lite	27	media
+# X / Twitter (28)
+com.twitter.android	28	
+# LinkedIn (29)
+com.linkedin.android	29	
+# Snapchat (30)
+com.snapchat.android	30	media
+# Telegram (31)
+org.telegram.messenger	31	media
+org.telegram.messenger.web	31	media
+org.thunderdog.challegram	31	media
+# Signal (32)
+org.thoughtcrime.securesms	32	media
+# Discord (33)
+com.discord	33	media
+# Reddit (34)
+com.reddit.frontpage	34	
+# Uber / Ola (35, 36)
+com.ubercab	35	
+com.ubercab.eats	35	
+com.olacabs.customer	36	
+# Meesho / Myntra (37, 38)
+com.meesho.supply	37	
+com.myntra.android	38	
+# Reliance Jio / Airtel (39, 40)
+com.jio.myjio	39	
+com.jio.media.jiobeats	39	media
+com.jio.jioplay.tv	39	media
+com.jio.media.ondemand	39	media
+com.jio.jiocloud	39	cloud
+com.myairtelapp	40	
+com.bsbportal.music	40	media
+# Indian Banks & Finance — Critical Auto-Protect
+com.snapwork.hdfc	41	critical
+com.hdfcbank.payzapp	41	critical
+com.csam.icici.bank.imobile	42	critical
+com.icicibank.pockets	42	critical
+com.sbi.lotusintouch	43	critical
+com.sbi.SBIFreedomPlus	43	critical
+com.axis.mobile	44	critical
+com.axisbank.	44	prefix,critical
+com.msf.kbank.mobile	45	critical
+com.kotak.	45	prefix,critical
+com.dreamplug.androidapp	59	critical
+com.zerodha.kite3	76	critical
+com.zerodha.coin	76	critical
+com.nextbillion.groww	77	critical
+in.upstox.app	78	critical
+com.bankofbaroda.mconnect	89	critical
+com.canarabank.mobility	89	critical
+com.Version1	89	critical
+com.fss.pnbpsp	89	critical
+com.infra.uboi	89	critical
+com.infrasofttech.centralbank	89	critical
+com.idfcfirstbank.optimus	89	critical
+com.fedmobile	89	critical
+com.yesbank	89	critical
+com.indusind.	89	prefix,critical
+com.rblbank.	89	prefix,critical
+com.freecharge.android	89	critical
+com.mobikwik_new	89	critical
+com.slice	89	critical
+com.fi.money	89	critical
+com.jupiter.	89	prefix,critical
+com.niyo.	89	prefix,critical
+com.angelbroking.	89	prefix,critical
+com.kuvera.	89	prefix,critical
+com.smallcase.	89	prefix,critical
+com.naviapp	89	critical
+com.bajajfinserv.	89	prefix,critical
+com.amazon.in.amazonpay	4	critical
+com.indmoney.	89	prefix,critical
+com.etmoney	89	critical
+com.payoneer.	89	prefix,critical
+com.revolut.	89	prefix,critical
+com.wise.	89	prefix,critical
+com.chase.	89	prefix,critical
+com.bankofamerica.	89	prefix,critical
+com.citi.	89	prefix,critical
+com.hsbc.	89	prefix,critical
+com.sc.	89	prefix,critical
+com.dbs.	89	prefix,critical
+# Gov / ID / Auth / Emergency (88, 91)
+com.digilocker.android	88	critical
+in.gov.uidai.mAadhaarPlus	88	critical
+in.gov.umang.negd.g2c	88	critical
+in.gov.epfo.	88	prefix,critical
+com.cris.utsmobile	88	critical
+cris.org.in.prs.ima	88	critical
+com.aarogyasetu	88	critical
+com.duosecurity.duomobile	91	critical
+com.authy.authy	91	critical
+com.bitwarden.authenticator	91	critical
+com.x8bit.bitwarden	91	critical
+com.agilebits.onepassword	91	critical
+com.keepassdroid	91	critical
+com.yubico.yubioath	91	critical
+org.freeotp	91	critical
+com.beemdevelopment.aegis	91	critical
+com.twofasapp	91	critical
+# Backup / Cloud / Storage (55, 92)
+com.dropbox.android	55	cloud
+com.nextcloud.client	92	cloud
+com.nutomic.syncthingandroid	92	cloud
+com.github.catfriend1.syncthingandroid	92	cloud
+mega.privacy.android.app	92	cloud
+com.box.android	92	cloud
+com.pcloud.pcloud	92	cloud
+# Other Major Apps
+com.adobe.	47	prefix
+com.dropbox.	55	prefix,cloud
+us.zoom.videomeetings	56	media
+in.startv.hotstar	57	media
+com.bt.bms	58	
+com.makemytrip	60	
+com.fsn.nykaa	61	
+com.bigbasket.mobileapp	62	
+com.grofers.customerapp	63	
+com.duolingo	64	
+com.pinterest	65	
+tv.twitch.android.app	66	media
+com.github.android	53	
+ch.protonmail.android	54	critical
+ch.protonvpn.android	54	critical
+com.openai.chatgpt	79	
+com.anthropic.claude	80	
+com.Slack	81	media
+notion.id	83	
+org.wikipedia	84	
+com.valvesoftware.android.steam.community	85	critical
+com.truecaller	86	critical,media
+org.mozilla.firefox	52	
+org.mozilla.fenix	52	
+com.brave.browser	93	
+com.duckduckgo.mobile.android	94	
+com.mventus.selfcare.activity	95	
+com.rapido.passenger	96	
+com.zeptoconsumerapp	97	
+com.dream11.fantasy.cricket.football.kabaddi	98	
+com.opentune.	99	prefix,media
+app.opentune.	99	prefix,media
+org.fossify.	99	prefix
+com.music.	99	prefix,media
+com.spotify.	27	prefix,media
+# Critical System / Telecom / IMS / Captive
+com.android.networkstack	2	critical
+com.google.android.networkstack	2	critical
+com.android.server.telecom	2	critical,media
+com.android.emergency	2	critical
+com.android.imsserviceentitlement	2	critical
+com.sec.imsservice	7	critical,media
+com.qualcomm.qti.telephonyservice	2	critical,media
+com.mediatek.ims	2	critical,media
+com.shannon.imsservice	2	critical,media
